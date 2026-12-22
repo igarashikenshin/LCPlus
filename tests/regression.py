@@ -51,7 +51,9 @@ program = r"""
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 """ + extract('static CGPoint LCBeadDragCenter(', '@interface LCPlusBeadView') + extract('static CGRect LCDrawerFrame(', '@implementation LCPlusOverlayController {') + extract('static BOOL LGKeepPage(', 'static CGFloat LGIconSide(') + config + extract('static NSString *const LGColumns', 'static CFTimeInterval LGStartTime') + extract('static void LGResetGridDefaults(', 'void LGClearPluginStorage(') + extract('static id LCPreferenceValueWithLegacyKey(', 'static NSDictionary<NSString *, NSNumber *> *LCSharedFolderNumberMap',core) + '\n' + extract(
-    '@interface LGEntry :', 'NSArray<NSDictionary *> *LGBlockingFolders(') + extract(
+    '@interface LGEntry :', 'static NSUserDefaults *LGHostPreferences(') + extract(
+    'static NSURL *LGIconURLUnderSupport(NSURL *support, id filename) {', 'static NSURL *LGCustomIconURL(') + extract(
+    'static BOOL LGValidCustomName(id name) {', 'static NSDictionary *LGNativeCustomization(') + extract(
     'static NSSet<NSString *> *LCSharedHiddenFoldersSet(', '// 多任务模式下是否隐藏',core) + r"""
 @interface LCPlusAppInfo : NSObject
 @property(copy) NSString *gridKey;
@@ -441,6 +443,14 @@ int main(int argc, const char **argv) {
         check([LGSortedEntries(apps,@"custom",@[]) isEqual:@[one,two,ten]], @"LC 空自定义顺序回退名称排序");
         check([LGSortedEntries(apps,@"manual",@[two.folder,one.folder]) isEqual:@[two,one,ten]], @"旧手动顺序仍按应用目录名读取");
         NSString *k1 = LGCustomizationKey(one), *k2 = LGCustomizationKey(two), *k10 = LGCustomizationKey(ten);
+        check([LGAppKey(NO,one.bundleId,one.folder) isEqual:k1] &&
+              ![LGAppKey(YES,one.bundleId,one.folder) isEqual:k1], @"侧边栏与网格外观键一致且区分共享应用");
+        check([LGNativeCustomizationKey(@"/Documents/Applications/one.app",@"id") isEqual:LGAppKey(NO,@"id",@"one.app")] &&
+              ![LGAppKey(NO,@"id",@"one.app") isEqual:LGAppKey(NO,@"id",@"one_2.app")], @"同包副本外观互不影响");
+        NSURL *hostSupport = [NSURL fileURLWithPath:@"/host/Library/Application Support" isDirectory:YES];
+        check([LGIconURLUnderSupport(hostSupport,@"icon.png").path isEqual:@"/host/Library/Application Support/LCGridLayout/Icons/icon.png"] &&
+              !LGIconURLUnderSupport(hostSupport,@"../icon.png") && !LGIconURLUnderSupport(hostSupport,NSNull.null), @"侧边栏只使用宿主图标目录内的 PNG");
+        check(LGValidCustomName(@"工作副本") && !LGValidCustomName(@"") && !LGValidCustomName(NSNull.null), @"有效自定义名优先，空值或损坏时回退");
         NSString *g1 = @"folder:1", *g2 = @"folder:2";
         NSArray *groups = LGAssignFolder(@[], k1, g1, @"工作");
         groups = LGAssignFolder(groups,k2,g1,nil);

@@ -2796,6 +2796,17 @@ static NSArray *LCBlockingSections(NSArray<LCPlusAppInfo *> *apps, NSArray *grou
 // MARK: - 原生微珠设置面板 (LCPlusSettingsViewController)
 
 static NSCache<NSString *, UIImage *> *s_tweakIconCache;
+static void LCPrepareSidebarIconCache(void) {
+    static dispatch_once_t cacheOnce;
+    dispatch_once(&cacheOnce, ^{
+        s_tweakIconCache = [[NSCache alloc] init];
+        s_tweakIconCache.countLimit = 256;
+    });
+}
+static NSDictionary *LGHostCustomizations(void);
+static NSString *LGAppKey(BOOL shared, NSString *bundleId, NSString *folder);
+static NSURL *LGIconURLUnderSupport(NSURL *support, id filename);
+static BOOL LGValidCustomName(id name);
 
 static BOOL LCBeadPinnedRight(void) {
     id value = LCLoadSharedConfig()[@"beadPinnedRight"];
@@ -2865,7 +2876,6 @@ static void LCReleaseModalHostWindowIfUnused(void);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 4) return 3;
     if (section == 3) return 1;
     if (section == 1 && !LGPreferencesUIAvailable()) return 1;
     return 2;
@@ -2963,18 +2973,6 @@ static void LCReleaseModalHostWindowIfUnused(void);
         cell.textLabel.text = @"插件版本";
         cell.detailTextLabel.text = @LCPLUS_VERSION;
         cell.imageView.image = [UIImage systemImageNamed:@"info.circle"];
-    } else if (indexPath.section == 4 && indexPath.row == 1) {
-        cell.textLabel.text = @"构建架构";
-#if defined(__arm64e__)
-        cell.detailTextLabel.text = @"arm64e";
-#elif defined(__arm64__)
-        cell.detailTextLabel.text = @"arm64";
-#elif defined(__x86_64__)
-        cell.detailTextLabel.text = @"x86_64";
-#else
-        cell.detailTextLabel.text = @"未知";
-#endif
-        cell.imageView.image = [UIImage systemImageNamed:@"cpu"];
     } else if (indexPath.section == 4) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"项目仓库";
@@ -3008,14 +3006,14 @@ static void LCReleaseModalHostWindowIfUnused(void);
 }
 
 - (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 4) return indexPath.row == 2 ? indexPath : nil;
+    if (indexPath.section == 4) return indexPath.row == 1 ? indexPath : nil;
     return indexPath.section == 1 || indexPath.section == 3 ? indexPath : nil;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 4) {
-        if (indexPath.row != 2) return;
+        if (indexPath.row != 1) return;
         NSURL *url = [NSURL URLWithString:@"https://github.com/igarashikenshin/LCPlus"];
         [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL opened) {
             if (opened || !self.viewIfLoaded.window || self.presentedViewController) return;
@@ -4454,6 +4452,9 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         primary = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject ?: primary;
     }
     NSArray<NSURL *> *roots = LCAppsRoots(primary);
+    LCPrepareSidebarIconCache();
+    NSDictionary *customizations = LGHostCustomizations();
+    NSURL *support = [primary.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Library/Application Support" isDirectory:YES];
     NSArray<LCInstalledAppRecord *> *records = LCEnumerateInstalledApps(roots, NULL);
     NSMutableArray<LCPlusAppInfo *> *results = [NSMutableArray array];
     NSSet<NSString *> *manualHidden = LCSharedHiddenFoldersSet();
@@ -4486,7 +4487,19 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         }
         if (!include) continue;
 
-        UIImage *icon = [self extractAppIconFromAppPath:fullPath plist:plist];
+        NSString *key = LGAppKey(record.shared, plist[@"CFBundleIdentifier"], item);
+        id custom = customizations[key];
+        if (![custom isKindOfClass:NSDictionary.class]) custom = nil;
+        if (LGValidCustomName(custom[@"name"])) name = custom[@"name"];
+        NSURL *customURL = LGIconURLUnderSupport(support, custom[@"icon"]);
+        // Custom icons get a new UUID filename on every edit.
+        UIImage *icon = customURL ? [s_tweakIconCache objectForKey:customURL.path] : nil;
+        if (customURL && !icon) {
+            UIImage *image = [UIImage imageWithContentsOfFile:customURL.path];
+            icon = [image imageByPreparingThumbnailOfSize:CGSizeMake(144, 144)] ?: image;
+            if (icon) [s_tweakIconCache setObject:icon forKey:customURL.path];
+        }
+        if (!icon) icon = [self extractAppIconFromAppPath:fullPath plist:plist];
 
         LCPlusAppInfo *info = [[LCPlusAppInfo alloc] initWithName:name
                                                                     folderName:item
@@ -4496,7 +4509,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         info.singleGuestActive = [item isEqual:activeFolder];
         info.bundleIdentifier = [plist[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? plist[@"CFBundleIdentifier"] : @"";
         if (includeBlocked && !runningUUIDs) {
-            info.gridKey = [NSString stringWithFormat:@"%@:%@:%@", record.shared ? @"shared" : @"local", plist[@"CFBundleIdentifier"] ?: @"", item];
+            info.gridKey = key;
             info.lcHidden = lcHidden;
         }
         [results addObject:info];
@@ -4512,12 +4525,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
 + (nullable UIImage *)extractAppIconFromAppPath:(NSString *)appPath plist:(NSDictionary *)plist {
     if (!appPath.length) return nil;
 
-    static dispatch_once_t cacheOnce;
-    dispatch_once(&cacheOnce, ^{
-        s_tweakIconCache = [[NSCache alloc] init];
-        s_tweakIconCache.countLimit = 256;
-    });
-
+    LCPrepareSidebarIconCache();
     NSString *iconKey = [NSString stringWithFormat:@"%@|%@|%@", appPath, plist[@"CFBundleVersion"], plist[@"CFBundleShortVersionString"]];
     UIImage *cached = [s_tweakIconCache objectForKey:iconKey];
     if (cached) return cached;
@@ -6305,10 +6313,13 @@ static BOOL LGSaveBackgroundImage(UIImage *image) {
 @implementation LGEntry
 @end
 
+static NSString *LGAppKey(BOOL shared, NSString *bundleId, NSString *folder) {
+    return [NSString stringWithFormat:@"%@:%@:%@", shared ? @"shared" : @"local", bundleId ?: @"", folder];
+}
 static NSString *LGCustomizationKey(LGEntry *entry) {
     if (entry.groupID.length) return entry.groupID;
     // No absolute sandbox path: it changes after reinstall/signing. Keep local/shared separate.
-    return [NSString stringWithFormat:@"%@:%@:%@", entry.shared ? @"shared" : @"local", entry.bundleId ?: @"", entry.folder];
+    return LGAppKey(entry.shared, entry.bundleId, entry.folder);
 }
 // LC sorts visible and hidden models separately. Stable ties retain scan order.
 static NSArray<LGEntry *> *LGSortedEntries(NSArray<LGEntry *> *apps, NSString *mode, NSArray *order) {
@@ -6417,9 +6428,15 @@ static NSOrderedCollectionDifference *LGGridDifference(NSArray *old, NSArray *ne
     return (diff.insertions.count + diff.removals.count <= 8) ? diff : nil;
 }
 
-NSArray<NSDictionary *> *LGBlockingFolders(NSArray<NSString *> *hiddenKeys) {
+static NSUserDefaults *LGHostPreferences(void) {
     NSUserDefaults *store = LGGet(NSUserDefaults.class, @"lcUserDefaults");
-    if (![store isKindOfClass:NSUserDefaults.class] || LGHost()) store = NSUserDefaults.standardUserDefaults;
+    return [store isKindOfClass:NSUserDefaults.class] && !LGHost() ? store : NSUserDefaults.standardUserDefaults;
+}
+static NSDictionary *LGHostCustomizations(void) {
+    return [LGHostPreferences() dictionaryForKey:LGCustomizations];
+}
+NSArray<NSDictionary *> *LGBlockingFolders(NSArray<NSString *> *hiddenKeys) {
+    NSUserDefaults *store = LGHostPreferences();
     return LGDisplayFolders(LGValidFolders([store arrayForKey:LGFolders]), hiddenKeys);
 }
 
@@ -6524,12 +6541,16 @@ static void LGSaveCustomization(LGEntry *entry, NSDictionary *value) {
     else [all removeObjectForKey:LGCustomizationKey(entry)];
     [NSUserDefaults.standardUserDefaults setObject:all forKey:LGCustomizations];
 }
-static NSURL *LGCustomIconURL(id filename) {
+static NSURL *LGIconURLUnderSupport(NSURL *support, id filename) {
     // Only plugin-owned, flat PNG filenames may resolve under Icons/.
     if (![filename isKindOfClass:NSString.class] || ![filename length] ||
         ![filename isEqualToString:[filename lastPathComponent]] || ![[filename pathExtension] isEqualToString:@"png"]) return nil;
-    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     return [[support URLByAppendingPathComponent:@"LCGridLayout/Icons" isDirectory:YES] URLByAppendingPathComponent:filename];
+}
+static NSURL *LGCustomIconURL(id filename) {
+    if (!filename) return nil;
+    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    return LGIconURLUnderSupport(support, filename);
 }
 static void LGRemoveCustomIcon(id filename) {
     NSURL *url = LGCustomIconURL(filename);
@@ -6549,7 +6570,7 @@ static NSString *LGNativeCustomizationKey(NSString *path, NSString *bundleId) {
     BOOL shared = [parent hasSuffix:@"/LiveContainer/Applications"];
     if (!shared && ![parent hasSuffix:@"/Documents/Applications"]) return nil;
     if (![path.pathExtension isEqualToString:@"app"]) return nil;
-    return [NSString stringWithFormat:@"%@:%@:%@", shared ? @"shared" : @"local", bundleId ?: @"", path.lastPathComponent];
+    return LGAppKey(shared, bundleId, path.lastPathComponent);
 }
 static NSDictionary *LGNativeCustomization(id appInfo) {
     NSDictionary *all = [NSUserDefaults.standardUserDefaults dictionaryForKey:LGCustomizations];
@@ -8652,7 +8673,9 @@ static void LGObserveImport(NSProgress *progress);
         CGRect area = CGRectMake(safe.left, minY, MAX(0, w - safe.left - safe.right), room);
         CGRect card = LGFolderCardFrame(area);
         card.origin.y = MAX(minY, MIN(bottom - card.size.height, h / 2 - card.size.height / 2));
-        self.folderTitle.frame = LGFolderTitleFrame(card, labelHeight);
+        CGRect titleRect = LGFolderTitleFrame(card, labelHeight);
+        self.folderTitle.bounds = (CGRect){CGPointZero, titleRect.size};
+        self.folderTitle.center = CGPointMake(CGRectGetMidX(titleRect), CGRectGetMidY(titleRect));
         self.folderCard.bounds = (CGRect){CGPointZero, card.size};
         self.folderCard.center = CGPointMake(CGRectGetMidX(card), CGRectGetMidY(card));
         self.folderCard.layer.cornerRadius = MIN(48, MIN(card.size.width, card.size.height) * 0.14);
@@ -11097,7 +11120,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     CGAffineTransform small = UIAccessibilityIsReduceMotionEnabled() ? CGAffineTransformIdentity :
         LGFolderCollapse(card.frame, self.folderIconRect);
     BOOL fade = CGAffineTransformIsIdentity(small);
-    NSTimeInterval duration = fade ? 0.18 : (opening ? 0.36 : 0.30);
+    NSTimeInterval duration = fade ? 0.15 : (opening ? 0.26 : 0.22);
     self.folderAnimationUntil = CACurrentMediaTime() + duration;
     if (opening) {
         card.transform = small;
@@ -11107,15 +11130,22 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
         self.folderBackdrop.userInteractionEnabled = NO;
     }
     UILabel *title = self.folderTitle;
-    if (opening) title.alpha = 0;
+    CGAffineTransform titleStart = fade ? CGAffineTransformIdentity : CGAffineTransformMakeTranslation(0, 8);
+    if (opening) {
+        title.transform = titleStart;
+        title.alpha = 0;
+    }
     UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction;
     BOOL blur = opening && !UIAccessibilityIsReduceTransparencyEnabled();
     [UIView animateWithDuration:duration delay:0 options:options | UIViewAnimationOptionCurveEaseInOut animations:^{
         self.folderBlur.effect = blur ? [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial] : nil;
         self.folderShade.alpha = opening ? 0.22 : 0;
+        self.folderHomeSnapshot.transform = opening && !fade ? CGAffineTransformMakeScale(1.055, 1.055) : CGAffineTransformIdentity;
     } completion:nil];
     options |= opening ? UIViewAnimationOptionCurveEaseOut : UIViewAnimationOptionCurveEaseInOut;
-    [UIView animateWithDuration:duration delay:0 options:options animations:^{
+    // Critically damped expansion keeps the card and icons within their final size.
+    [UIView animateWithDuration:duration delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
+                       options:options animations:^{
         self.switchButton.alpha = self.updateButton.alpha = opening ? 0 : 1;
         card.transform = opening ? CGAffineTransformIdentity : small;
     } completion:^(BOOL finished) {
@@ -11128,7 +11158,10 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     [UIView animateWithDuration:opening ? duration * 0.52 : duration delay:0 options:options
                      animations:^{ card.alpha = opening ? 1 : 0; } completion:nil];
     [UIView animateWithDuration:duration * 0.75 delay:0 options:options
-                     animations:^{ title.alpha = opening ? 1 : 0; } completion:nil];
+                     animations:^{
+        title.transform = opening ? CGAffineTransformIdentity : titleStart;
+        title.alpha = opening ? 1 : 0;
+    } completion:nil];
 }
 
 - (BOOL)accessibilityPerformEscape {
