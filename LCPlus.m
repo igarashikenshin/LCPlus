@@ -2849,7 +2849,8 @@ static void LCReleaseModalHostWindowIfUnused(void);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section >= 3) return 1;
+    if (section == 4) return 3;
+    if (section == 3) return 1;
     if (section == 1 && !LGPreferencesUIAvailable()) return 1;
     return 2;
 }
@@ -2942,6 +2943,22 @@ static void LCReleaseModalHostWindowIfUnused(void);
         sw.on = _hideMultitaskWindowBar;
         [sw addTarget:self action:@selector(handleHideMultitaskWindowBarChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
+    } else if (indexPath.section == 4 && indexPath.row == 0) {
+        cell.textLabel.text = @"插件版本";
+        cell.detailTextLabel.text = @LCPLUS_VERSION;
+        cell.imageView.image = [UIImage systemImageNamed:@"info.circle"];
+    } else if (indexPath.section == 4 && indexPath.row == 1) {
+        cell.textLabel.text = @"构建架构";
+#if defined(__arm64e__)
+        cell.detailTextLabel.text = @"arm64e";
+#elif defined(__arm64__)
+        cell.detailTextLabel.text = @"arm64";
+#elif defined(__x86_64__)
+        cell.detailTextLabel.text = @"x86_64";
+#else
+        cell.detailTextLabel.text = @"未知";
+#endif
+        cell.imageView.image = [UIImage systemImageNamed:@"cpu"];
     } else if (indexPath.section == 4) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"项目仓库";
@@ -2975,12 +2992,14 @@ static void LCReleaseModalHostWindowIfUnused(void);
 }
 
 - (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    return indexPath.section == 1 || indexPath.section >= 3 ? indexPath : nil;
+    if (indexPath.section == 4) return indexPath.row == 2 ? indexPath : nil;
+    return indexPath.section == 1 || indexPath.section == 3 ? indexPath : nil;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 4) {
+        if (indexPath.row != 2) return;
         NSURL *url = [NSURL URLWithString:@"https://github.com/igarashikenshin/LCPlus"];
         [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL opened) {
             if (opened || !self.viewIfLoaded.window || self.presentedViewController) return;
@@ -8067,6 +8086,7 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 @property(nonatomic, strong) UIPageControl *folderDots;
 @property(nonatomic, strong) UIControl *folderBackdrop;
 @property(nonatomic, strong) UIVisualEffectView *folderBlur;
+@property(nonatomic, strong) UIView *folderShade;
 @property(nonatomic, strong) UIView *folderHomeSnapshot;
 @property(nonatomic, copy) NSDictionary<NSString *, UIImage *> *folderHomeImages;
 @property(nonatomic) CFTimeInterval folderAnimationUntil;
@@ -10950,6 +10970,16 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     [backdrop addSubview:blur];
     self.folderBlur = blur;
 
+    // Keep dimming independent of UIKit's material and its internal views.
+    UIView *shade = [[UIView alloc] initWithFrame:backdrop.bounds];
+    shade.autoresizingMask = blur.autoresizingMask;
+    shade.userInteractionEnabled = NO;
+    shade.backgroundColor = UIColor.blackColor;
+    shade.alpha = 0;
+    [backdrop addSubview:shade];
+    self.folderShade = shade;
+    [backdrop layoutIfNeeded];
+
     UILabel *title = [UILabel new];
     title.font = [UIFont systemFontOfSize:32 weight:UIFontWeightSemibold];
     title.textColor = UIColor.whiteColor;
@@ -11012,6 +11042,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     self.folderHomeSnapshot = nil;
     self.folderBackdrop = nil;
     self.folderBlur = nil;
+    self.folderShade = nil;
     [self.folderTitle removeFromSuperview];
     self.folderTitle = nil;
     self.folderDots = nil;
@@ -11062,11 +11093,14 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     UILabel *title = self.folderTitle;
     if (opening) title.alpha = 0;
     UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction;
+    BOOL blur = opening && !UIAccessibilityIsReduceTransparencyEnabled();
+    [UIView animateWithDuration:duration delay:0 options:options | UIViewAnimationOptionCurveEaseInOut animations:^{
+        self.folderBlur.effect = blur ? [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial] : nil;
+        self.folderShade.alpha = opening ? 0.22 : 0;
+    } completion:nil];
     options |= opening ? UIViewAnimationOptionCurveEaseOut : UIViewAnimationOptionCurveEaseInOut;
     [UIView animateWithDuration:duration delay:0 options:options animations:^{
         self.switchButton.alpha = self.updateButton.alpha = opening ? 0 : 1;
-        self.folderBlur.effect = opening ? [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial] : nil;
-        self.folderBlur.contentView.backgroundColor = opening ? [UIColor colorWithRed:0.03 green:0.05 blue:0.11 alpha:0.32] : UIColor.clearColor;
         card.transform = opening ? CGAffineTransformIdentity : small;
     } completion:^(BOOL finished) {
         if (opening || self.folderCard != card) return;

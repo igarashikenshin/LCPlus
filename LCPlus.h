@@ -13,6 +13,8 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
+#define LCPLUS_VERSION "1.0.0"
+
 NS_ASSUME_NONNULL_BEGIN
 
 // MARK: - 沙盒应用元数据模型

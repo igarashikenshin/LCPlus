@@ -7,12 +7,20 @@ LCPlus 是一款面向 LiveContainer 3.8.0 及以上版本的 iOS 插件。它�
 <p align="center">
   <a href="docs/screenshots/grid-light.webp"><img src="docs/screenshots/grid-light.webp" width="32%" alt="应用网格（浅色）"></a>
   <a href="docs/screenshots/folder-light.webp"><img src="docs/screenshots/folder-light.webp" width="32%" alt="文件夹（浅色）"></a>
-  <a href="docs/screenshots/settings-light.webp"><img src="docs/screenshots/settings-light.webp" width="32%" alt="边缘手势设置（浅色）"></a>
+  <a href="docs/screenshots/layout.webp"><img src="docs/screenshots/layout.webp" width="32%" alt="自订布局"></a>
 </p>
 <p align="center">
   <a href="docs/screenshots/grid-dark.webp"><img src="docs/screenshots/grid-dark.webp" width="32%" alt="应用网格（深色）"></a>
   <a href="docs/screenshots/folder-dark.webp"><img src="docs/screenshots/folder-dark.webp" width="32%" alt="文件夹（深色）"></a>
-  <a href="docs/screenshots/settings-dark.webp"><img src="docs/screenshots/settings-dark.webp" width="32%" alt="液态边框设置（深色）"></a>
+  <a href="docs/screenshots/menu.webp"><img src="docs/screenshots/menu.webp" width="32%" alt="应用长按菜单"></a>
+</p>
+<p align="center">
+  <a href="docs/screenshots/sources.webp"><img src="docs/screenshots/sources.webp" width="32%" alt="应用源与更新"></a>
+  <a href="docs/screenshots/detail.webp"><img src="docs/screenshots/detail.webp" width="32%" alt="应用详情"></a>
+</p>
+<p align="center">
+  <a href="docs/screenshots/settings-light.webp"><img src="docs/screenshots/settings-light.webp" width="32%" alt="边缘手势设置"></a>
+  <a href="docs/screenshots/settings-dark.webp"><img src="docs/screenshots/settings-dark.webp" width="32%" alt="液态边框设置"></a>
 </p>
 
 ## 应用网格

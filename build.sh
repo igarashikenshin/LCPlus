@@ -9,7 +9,8 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_NAME="LCPlus"
 DYLIB_OUT="${SCRIPT_DIR}/${OUTPUT_NAME}.dylib"
-VERSION=1.0.0
+VERSION="$(awk -F'"' '/^#define LCPLUS_VERSION / {print $2}' "${SCRIPT_DIR}/LCPlus.h")"
+[[ -n "$VERSION" ]] || { echo "未找到 LCPLUS_VERSION" >&2; exit 1; }
 
 echo "======================================================="
 echo "🚀 开始构建 LiveContainer 全能应用切换器插件 (${OUTPUT_NAME})"
