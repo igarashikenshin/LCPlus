@@ -2,6 +2,19 @@
 
 LCPlus 是一款面向 LiveContainer 3.8.0 及以上版本的 iOS 插件。它将应用列表显示为可分页的图标网格，并提供侧边栏，让你在运行应用时直接切换窗口、调整缩放或进入画中画。
 
+## 项目截图
+
+<p align="center">
+  <a href="docs/screenshots/grid-light.webp"><img src="docs/screenshots/grid-light.webp" width="32%" alt="应用网格（浅色）"></a>
+  <a href="docs/screenshots/folder-light.webp"><img src="docs/screenshots/folder-light.webp" width="32%" alt="文件夹（浅色）"></a>
+  <a href="docs/screenshots/settings-light.webp"><img src="docs/screenshots/settings-light.webp" width="32%" alt="边缘手势设置（浅色）"></a>
+</p>
+<p align="center">
+  <a href="docs/screenshots/grid-dark.webp"><img src="docs/screenshots/grid-dark.webp" width="32%" alt="应用网格（深色）"></a>
+  <a href="docs/screenshots/folder-dark.webp"><img src="docs/screenshots/folder-dark.webp" width="32%" alt="文件夹（深色）"></a>
+  <a href="docs/screenshots/settings-dark.webp"><img src="docs/screenshots/settings-dark.webp" width="32%" alt="液态边框设置（深色）"></a>
+</p>
+
 ## 应用网格
 
 - **排序与整理**　选择 LiveContainer 的排序规则时，网格跟随原生顺序。选择「自订」后，可以拖动应用和文件夹，停在屏幕边缘即可跨页移动。切换排序方式会保留自订布局。
