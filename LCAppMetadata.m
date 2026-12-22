@@ -67,18 +67,23 @@ NSDictionary *LCAppPlist(NSURL *url, BOOL *exists) {
 
 NSString *LCAppContainer(NSDictionary *meta) {
     id name = meta[@"LCDataUUID"];
-    if ([name isKindOfClass:NSString.class] && [name length]) return name;
+    NSString *preferred = [name isKindOfClass:NSString.class] && [name length] ? name : nil;
     id list = meta[@"LCContainers"];
+    // Only legacy LC records without a list implicitly own LCDataUUID.
+    // An explicit empty list makes LC create a container on first launch.
+    if (!list) return preferred;
     if (![list isKindOfClass:NSArray.class]) return nil;
     NSString *only = nil;
+    BOOL multiple = NO;
     for (id item in list) {
         if (![item isKindOfClass:NSDictionary.class]) continue;
         id folder = item[@"folderName"];
         if (![folder isKindOfClass:NSString.class] || ![folder length]) continue;
-        if (only) return nil;
+        if ([preferred isEqual:folder]) return preferred;
+        if (only && ![only isEqual:folder]) multiple = YES;
         only = folder;
     }
-    return only;
+    return multiple ? nil : only;
 }
 
 NSURL *LCSharedAppsRoot(void) {

@@ -8136,7 +8136,6 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 - (void)syncIconAppearance;
 - (void)refreshVisibleIcons;
 - (void)updateIconLayout;
-- (BOOL)lgContainerExists:(LGEntry *)entry;
 - (void)lgLaunchEntry:(LGEntry *)entry;
 - (void)lgOpenAppSettingsForEntry:(LGEntry *)entry;
 - (UIScrollView *)lgNativeListScrollView;
@@ -8599,7 +8598,7 @@ static void LGObserveImport(NSProgress *progress);
         CGFloat hostX = CGRectGetMinX(hostTitle);
         if (hostX > 4 && hostX < 60) inset = hostX;
     }
-    BOOL importing = self.importBar && !self.importBar.hidden;
+    BOOL importing = self.importLabel && !self.importLabel.hidden;
     CGFloat right = w - inset - (self.layoutButton.hidden ? 0 : 76);
     if (importing) {
         self.importLabel.frame = CGRectMake(MAX(inset, right - 118), top + 13, MIN(118, MAX(0, right - inset)), titleHeight);
@@ -9006,7 +9005,7 @@ static void LGObserveImport(NSProgress *progress);
 
 - (void)lgInstallSourceApp:(LGSourceApp *)app {
     if (self.installHUD) return;
-    if (LGImportTimer || (self.importBar && !self.importBar.hidden)) {
+    if (LGImportTimer || (self.importLabel && !self.importLabel.hidden)) {
         [self showInstallError:@"正在安装其他应用，请稍后再试。"];
         return;
     }
@@ -9172,7 +9171,13 @@ static void LGObserveImport(NSProgress *progress);
         const char *type = field ? ivar_getTypeEncoding(field) : NULL;
         if (type && *type == '@') {
             id bar = object_getIvar(injector, field);
-            if ([bar isKindOfClass:UIProgressView.class]) return bar;
+            if ([bar isKindOfClass:UIProgressView.class]) {
+                if (![bar window] && ![bar isHidden]) {
+                    UIProgressView *attached = LGProgressViewInView(self.navigationController.navigationBar);
+                    if (attached.window && !attached.hidden) return attached;
+                }
+                return bar;
+            }
         }
     }
     UIProgressView *bar = self.importSource;
@@ -9181,8 +9186,22 @@ static void LGObserveImport(NSProgress *progress);
     return LGProgressViewInView(nav);
 }
 
+// LC can update a detached progress view. Only a bar actually on screen
+// replaces the grid's bar. The percentage label tracks the import either way.
+- (BOOL)lgNativeImportBarVisible {
+    UIProgressView *bar = self.importSource;
+    UIWindow *window = self.viewIfLoaded.window;
+    if (!window || bar.window != window || CGRectIsEmpty(bar.bounds)) return NO;
+    CGRect rect = [bar convertRect:bar.bounds toView:window];
+    for (UIView *view = bar; view; view = view.superview) {
+        if (view.hidden || view.alpha <= 0.01) return NO;
+        if (view.clipsToBounds) rect = CGRectIntersection(rect, [view convertRect:view.bounds toView:window]);
+    }
+    return CGRectIntersectsRect(window.bounds, rect);
+}
+
 - (void)lgDisplayImport:(BOOL)show value:(float)value {
-    BOOL active = self.importBar && !self.importBar.hidden;
+    BOOL active = self.importLabel && !self.importLabel.hidden;
     if (show && !self.importBar) {
         self.importBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
         self.importBar.accessibilityLabel = @"安装进度";
@@ -9197,8 +9216,9 @@ static void LGObserveImport(NSProgress *progress);
         self.importLabel.text = value > 0 ? [NSString stringWithFormat:@"正在安装 %.0f%%", value * 100] : @"正在处理安装包…";
         [self.importBar setProgress:value animated:active && value > self.importBar.progress && !UIAccessibilityIsReduceMotionEnabled()];
     }
+    self.importBar.hidden = !show || [self lgNativeImportBarVisible];
     if (show != active) {
-        self.importBar.hidden = self.importLabel.hidden = !show;
+        self.importLabel.hidden = !show;
         [self.view setNeedsLayout];
     }
 }
@@ -9210,7 +9230,7 @@ static void LGObserveImport(NSProgress *progress);
         return;
     }
     UIProgressView *source = [self lgAppInstallBar];
-    BOOL active = self.importBar && !self.importBar.hidden;
+    BOOL active = self.importLabel && !self.importLabel.hidden;
     BOOL visible = source && !source.hidden;
     CFTimeInterval now = CACurrentMediaTime();
     float value = source.progress;
@@ -9804,41 +9824,30 @@ static void LGObserveImport(NSProgress *progress);
     }
     entry.hidden = state == LGEntryStateHidden;
     entry.container = LCAppContainer(meta);
-    if (entry.container.length > 0 && ![self lgContainerExists:entry]) {
-        // LiveContainer's own list fails on this app too ("未能打开文件…"): the
-        // LCDataUUID points at a data container that is no longer on disk. Say so
-        // instead of letting the host throw a bare filename at the user.
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法启动"
-                                                                       message:[NSString stringWithFormat:
-            @"这个应用的数据容器“%@”在 LiveContainer 里已不存在。\n\nLiveContainer 的原生列表点它也会报同样的错，所以不是网格的问题。请在 LC 里给它重建容器，或重新导入这个 app。\n\n仍可点「仍然尝试」，但通常会失败。",
-            entry.container]
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-        __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"仍然尝试" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [weakSelf lgLaunchEntry:entry];
-        }]];
-        [self presentAlert:alert retries:0];
-        return;
+    // A new copy can have no data directory yet. LC's runApp owns creation.
+    // If several containers exist without a valid default, ask instead of
+    // silently opening another profile or launching with a missing UUID.
+    if (!entry.container.length && [meta[@"LCContainers"] isKindOfClass:NSArray.class]) {
+        NSArray *names = LCContainerNames(@{@"LCContainers":meta[@"LCContainers"]});
+        if (names.count > 1) {
+            UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"选择数据容器"
+                message:entry.name preferredStyle:UIAlertControllerStyleAlert];
+            __weak typeof(self) weakSelf = self;
+            for (NSDictionary *row in meta[@"LCContainers"]) {
+                NSString *folder = row[@"folderName"];
+                NSString *name = [row[@"name"] isKindOfClass:NSString.class] ? row[@"name"] : nil;
+                NSString *title = name.length && ![name isEqual:folder] ? [NSString stringWithFormat:@"%@ · %@", name, folder] : folder;
+                [picker addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    entry.container = folder;
+                    [weakSelf lgLaunchEntry:entry];
+                }]];
+            }
+            [picker addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+            [self presentAlert:picker retries:0];
+            return;
+        }
     }
     [self lgLaunchEntry:entry];
-}
-
-// Container folders live next to the app: private list under Documents/Data/
-// Application, shared list under the app group. If neither has the folder, the
-// record is stale.
-- (BOOL)lgContainerExists:(LGEntry *)entry {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
-    NSURL *primary = [[entry.url URLByDeletingLastPathComponent] URLByDeletingLastPathComponent];
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        NSURL *base = attempt == 0 ? primary : (entry.shared ? docs : LCSharedAppsRoot().URLByDeletingLastPathComponent);
-        if (!base) continue;
-        NSURL *url = [[base URLByAppendingPathComponent:@"Data/Application"] URLByAppendingPathComponent:entry.container];
-        BOOL directory = NO;
-        if ([fm fileExistsAtPath:url.path isDirectory:&directory] && directory) return YES;
-    }
-    return NO;
 }
 
 // LiveContainer picks the launch route per app: a multitask window when that app (or
@@ -10122,6 +10131,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 // through runApp — never use it as the primary path, only when the native URL is
 // rejected.
 - (BOOL)lgLaunchViaHostAPI:(LGEntry *)entry {
+    if (!entry.container.length) return NO; // The direct bootstrap cannot create a container.
     Class utils = NSClassFromString(@"LCSharedUtils");
     SEL direct = NSSelectorFromString(@"launchToGuestAppWithURL:");
     if (!utils || ![utils respondsToSelector:direct]) return NO;
@@ -10176,7 +10186,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 
     // Hidden apps cannot be resolved by LiveContainer's visible-model deep-link
     // handler (strict hiding). Use the host launch APIs directly for them.
-    if (entry.hidden && [self lgLaunchHiddenEntryDirectly:entry]) return;
+    if (entry.hidden && entry.container.length && [self lgLaunchHiddenEntryDirectly:entry]) return;
 
     // Single source of truth: open the app with its own launch URL and let LC's
     // native flow (onOpenURL -> dispatchURL -> LCAppModel.runApp) do everything.

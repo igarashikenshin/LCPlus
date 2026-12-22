@@ -103,12 +103,20 @@ static void LGInteractionFeedback(id view) {}
 """ + extract('- (void)footerTapped:', '- (void)requestHiddenUnlock {') + r"""
 @end
 @interface UIProgressView : NSObject
+@property CGRect bounds;
+@property CGFloat alpha;
+@property BOOL clipsToBounds;
+@property (weak) UIProgressView *superview;
+- (CGRect)convertRect:(CGRect)rect toView:(id)view;
 @property(getter=isHidden) BOOL hidden;
 @property (weak) id window;
 @property float progress;
 @end
 @implementation UIProgressView
+- (CGRect)convertRect:(CGRect)rect toView:(id)view { return rect; }
 @end
+typedef UIProgressView UIView;
+typedef UIProgressView UIWindow;
 @interface Panel : NSObject
 @property(strong) Panel *installHUD;
 @property(strong) UIProgressView *nativeInstallProgressView;
@@ -137,6 +145,8 @@ static void LGInteractionFeedback(id view) {}
 @end
 @implementation LGGridController
 - (id)window { return self; }
+- (CGRect)bounds { return CGRectMake(0,0,390,840); }
+""" + extract("- (BOOL)lgNativeImportBarVisible {", "- (void)lgDisplayImport:") + r"""
 - (LGGridController *)viewIfLoaded { return self; }
 - (UIProgressView *)lgAppInstallBar { return self.bar; }
 - (void)lgDisplayImport:(BOOL)show value:(float)value { self.showing = show; self.value = value; }
@@ -180,6 +190,15 @@ int main(int argc, const char **argv) {
         pump();
         check(grid.showing && fabs(grid.value-.4)<.001, @"无原生进度条时解压过半显示 40%");
         grid.bar = [UIProgressView new]; grid.bar.progress = .4;
+        pump();
+        check(![grid lgNativeImportBarVisible], @"未挂载的 LC 进度条需要网格补显示");
+        grid.bar.window = grid; grid.bar.bounds = CGRectMake(0,0,390,2); grid.bar.alpha = 1;
+        check([grid lgNativeImportBarVisible], @"LC 导航栏已显示进度时不重复绘制");
+        UIView *navBar = [UIView new]; navBar.alpha = 1; navBar.hidden = YES;
+        grid.bar.superview = navBar;
+        check(![grid lgNativeImportBarVisible], @"导航栏隐藏时恢复网格进度");
+        navBar.hidden = NO;
+        check([grid lgNativeImportBarVisible], @"导航栏恢复时交回原生进度");
         grid.installHUD = YES;
         pump();
         check(!grid.showing, @"应用源 HUD 避免重复进度");
@@ -551,6 +570,14 @@ int main(int argc, const char **argv) {
               [query[@"container-folder-name"] isEqual:@"UUID / 1"] &&
               [query[@"folder-name"] isEqual:@"App & Demo.app"], @"统一启动 URL 对特殊字符安全编码并保留旧别名");
         check(!LCGuestLaunchURL(@"livecontainer", @"", nil, NO), @"启动 URL 拒绝空应用名");
+        NSDictionary *fresh = @{@"LCDataUUID":@"old", @"LCContainers":@[]};
+        check(!LCAppContainer(fresh), @"新副本空容器列表不沿用旧 UUID");
+        NSURL *copyURL = LCGuestLaunchURL(@"livecontainer", @"example_123.app", LCAppContainer(fresh), NO);
+        check([copyURL.query isEqual:@"bundle-name=example_123.app"], @"首次启动只指定副本目录，由 LC 初始化容器");
+        NSArray *profiles = @[@{@"folderName":@"A"}, @{@"folderName":@"B"}];
+        check([LCAppContainer(@{@"LCDataUUID":@"old", @"LCContainers":@[profiles[0]]}) isEqual:@"A"], @"失效默认值回退到当前唯一容器");
+        check([LCAppContainer(@{@"LCDataUUID":@"B", @"LCContainers":profiles}) isEqual:@"B"], @"保留有效的多容器默认值");
+        check(!LCAppContainer(@{@"LCDataUUID":@"old", @"LCContainers":profiles}), @"多容器无有效默认值时不猜测");
         NSURL *meta = [NSURL fileURLWithPath:[testFile stringByAppendingString:@".info"]];
         NSDictionary *sample = @{@"LCContainers":@[@{@"folderName":@"A"}], @"test":pages};
         if (![sample writeToURL:meta atomically:YES]) return 2;
