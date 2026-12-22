@@ -1,0 +1,316 @@
+#import "LGSourceManager.h"
+#import <objc/message.h>
+
+NSString *const LGSourceManagerDidUpdateNotification = @"LCGridLayoutSourceDidUpdate";
+static NSString *const LGAltStoreSourceURLsKey = @"LCAltStoreSourceURLs";
+
+@implementation LGSourceVersion
+@end
+@implementation LGSourceApp
+@end
+
+NSUserDefaults *LGAppGroupDefaults(void) {
+    Class utils = NSClassFromString(@"LCSharedUtils");
+    SEL getter = NSSelectorFromString(@"appGroupID");
+    NSString *groupID = [utils respondsToSelector:getter] ? ((id (*)(id,SEL))objc_msgSend)(utils,getter) : nil;
+    if (![groupID isKindOfClass:NSString.class] || groupID.length == 0) return nil;
+    return [[NSUserDefaults alloc] initWithSuiteName:groupID];
+}
+
+@implementation LGSourceManager
+
++ (instancetype)shared {
+    static LGSourceManager *manager;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        manager = [LGSourceManager new];
+        manager.apps = @[];
+        manager.errors = @[];
+    });
+    return manager;
+}
+
+NSComparisonResult LGCompareVersions(NSString *a, NSString *b) {
+    if (![a isKindOfClass:NSString.class] || ![b isKindOfClass:NSString.class]) {
+        return NSOrderedSame;
+    }
+    if (!a.length && !b.length) return NSOrderedSame;
+    if (!a.length) return NSOrderedAscending;
+    if (!b.length) return NSOrderedDescending;
+    NSMutableArray<NSString *> *pa = [[a componentsSeparatedByString:@"."] mutableCopy];
+    NSMutableArray<NSString *> *pb = [[b componentsSeparatedByString:@"."] mutableCopy];
+    NSCharacterSet *nonDigits = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
+    while (pa.count > 1 && [pa.lastObject longLongValue] == 0 &&
+           [pa.lastObject rangeOfCharacterFromSet:nonDigits].location == NSNotFound) {
+        [pa removeLastObject];
+    }
+    while (pb.count > 1 && [pb.lastObject longLongValue] == 0 &&
+           [pb.lastObject rangeOfCharacterFromSet:nonDigits].location == NSNotFound) {
+        [pb removeLastObject];
+    }
+    NSUInteger count = MAX(pa.count, pb.count);
+    BOOL hasSuffix = NO;
+    for (NSUInteger i = 0; i < count; i++) {
+        NSString *sa = i < pa.count ? pa[i] : @"0";
+        NSString *sb = i < pb.count ? pb[i] : @"0";
+        if ([sa rangeOfCharacterFromSet:nonDigits].location != NSNotFound ||
+            [sb rangeOfCharacterFromSet:nonDigits].location != NSNotFound) {
+            hasSuffix = YES;
+        }
+        long long va = sa.longLongValue;
+        long long vb = sb.longLongValue;
+        if (va != vb) return va > vb ? NSOrderedDescending : NSOrderedAscending;
+    }
+    if (hasSuffix) return [a localizedStandardCompare:b];
+    return NSOrderedSame;
+}
+
+NSURL *LGResolveURL(id raw, NSURL *baseURL) {
+    if (![raw isKindOfClass:NSString.class] || ![(NSString *)raw length]) return nil;
+    NSString *value = [(NSString *)raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!value.length) return nil;
+    if ((!baseURL || baseURL.isFileURL) && [value hasPrefix:@"/"]) return [NSURL fileURLWithPath:value];
+    NSURL *url = [NSURL URLWithString:value];
+    if (url.scheme.length == 0 && baseURL) {
+        url = [NSURL URLWithString:value relativeToURL:baseURL].absoluteURL;
+    }
+    if (url.isFileURL) return (!baseURL || baseURL.isFileURL) ? url : nil;
+    NSString *scheme = url.scheme.lowercaseString;
+    return ([scheme isEqual:@"https"] || [scheme isEqual:@"http"]) && url.host.length ? url : nil;
+}
+
+static NSArray<NSString *> *LGSourceURLs(void) {
+    NSArray *stored = [NSUserDefaults.standardUserDefaults arrayForKey:LGAltStoreSourceURLsKey];
+    if (![stored isKindOfClass:NSArray.class] || stored.count == 0) {
+        NSUserDefaults *group = LGAppGroupDefaults();
+        if (group) stored = [group arrayForKey:LGAltStoreSourceURLsKey];
+    }
+    NSMutableOrderedSet<NSString *> *urls = [NSMutableOrderedSet orderedSet];
+    for (id value in ([stored isKindOfClass:NSArray.class] ? stored : @[])) {
+        if (![value isKindOfClass:NSString.class]) continue;
+        NSString *raw = [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (raw.length) [urls addObject:raw];
+    }
+    return urls.array;
+}
+
+NSString *LGBuildNumber(NSDictionary *json) {
+    for (NSString *key in @[@"buildNumber", @"buildVersion"]) {
+        id value = json[key];
+        if ([value isKindOfClass:NSNumber.class]) return [value stringValue];
+        if ([value isKindOfClass:NSString.class] && [value length]) return value;
+    }
+    return @"";
+}
+
+NSComparisonResult LGCompareRelease(NSString *a, NSString *buildA, NSString *b, NSString *buildB) {
+    NSComparisonResult result = LGCompareVersions(a, b);
+    return result == NSOrderedSame ? LGCompareVersions(buildA ?: @"", buildB ?: @"") : result;
+}
+
+static BOOL LGNewer(LGSourceVersion *a, LGSourceVersion *b) {
+    return !b || LGCompareRelease(a.version, a.buildVersion, b.version, b.buildVersion) == NSOrderedDescending;
+}
+
+NSArray<LGSourceApp *> *LGMergeSources(NSArray<LGSourceApp *> *collected) {
+    NSMutableDictionary<NSString *, LGSourceApp *> *byID = [NSMutableDictionary new];
+    for (LGSourceApp *item in collected) {
+        if (item.bundleId.length && LGNewer(item.latestVersion, byID[item.bundleId].latestVersion))
+            byID[item.bundleId] = item;
+    }
+    return byID.allValues;
+}
+
+static NSString *LGSourceText(id value) {
+    return [value isKindOfClass:NSString.class] ?
+        [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+}
+
+static NSArray<NSURL *> *LGSourceScreenshots(id items, NSURL *baseURL) {
+    if (![items isKindOfClass:NSArray.class]) return @[];
+    NSMutableOrderedSet *urls = [NSMutableOrderedSet new];
+    for (id item in items) {
+        id raw = [item isKindOfClass:NSDictionary.class] ? (item[@"imageURL"] ?: item[@"url"]) : item;
+        NSURL *url = LGResolveURL(raw, baseURL);
+        if (url) [urls addObject:url];
+        if (urls.count == 10) break;
+    }
+    return urls.array;
+}
+
+static void LGReadVersionDetails(LGSourceVersion *release, NSDictionary *row, BOOL legacy) {
+    NSString *notes = LGSourceText(row[@"versionDescription"]);
+    if (!notes.length && !legacy) notes = LGSourceText(row[@"localizedDescription"]);
+    if (!notes.length) notes = LGSourceText(row[@"releaseNotes"]);
+    release.releaseNotes = notes;
+    release.releaseDate = LGSourceText(row[legacy ? @"versionDate" : @"date"]);
+    if (!release.releaseDate.length) release.releaseDate = LGSourceText(row[@"date"]);
+    release.minimumOS = LGSourceText(row[@"minOSVersion"]);
+    id size = row[@"size"];
+    if ([size isKindOfClass:NSString.class] || [size isKindOfClass:NSNumber.class])
+        release.downloadSize = MAX(0, [size longLongValue]);
+}
+
+LGSourceVersion *LGBestVersionForApp(NSDictionary *app, NSURL *baseURL) {
+    NSArray *versions = [app[@"versions"] isKindOfClass:NSArray.class] ? app[@"versions"] : @[];
+    LGSourceVersion *best = nil;
+    for (NSUInteger i = 0; i <= versions.count; i++) {
+        BOOL legacy = i == versions.count;
+        if (legacy && best) break;
+        NSDictionary *row = legacy ? app : versions[i];
+        if (![row isKindOfClass:NSDictionary.class]) continue;
+        NSString *version = LGSourceText(row[@"version"]);
+        NSURL *download = LGResolveURL(row[@"downloadURL"], baseURL);
+        if (!version.length || !download) continue;
+        LGSourceVersion *candidate = [LGSourceVersion new];
+        candidate.version = version;
+        candidate.buildVersion = LGBuildNumber(row);
+        candidate.downloadURL = download;
+        if (!LGNewer(candidate, best)) continue;
+        LGReadVersionDetails(candidate, row, legacy);
+        best = candidate;
+    }
+    return best;
+}
+
+NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError **outError) {
+    if (!data.length) {
+        if (outError) *outError = [NSError errorWithDomain:@"LCGridLayoutSource" code:1 userInfo:@{NSLocalizedDescriptionKey:@"源返回了空内容"}];
+        return nil;
+    }
+    id rootObject = nil;
+    @try {
+        rootObject = [NSJSONSerialization JSONObjectWithData:data options:0 error:outError];
+    } @catch (__unused NSException *e) {
+        rootObject = nil;
+    }
+    if (![rootObject isKindOfClass:NSDictionary.class]) {
+        if (outError && !*outError) *outError = [NSError errorWithDomain:@"LCGridLayoutSource" code:2 userInfo:@{NSLocalizedDescriptionKey:@"源不是有效的 JSON 对象"}];
+        return nil;
+    }
+    NSDictionary *root = (NSDictionary *)rootObject;
+    NSString *sourceName = [root[@"name"] isKindOfClass:NSString.class] ? root[@"name"] : (baseURL.host.length ? baseURL.host : baseURL.lastPathComponent);
+    id rawApps = root[@"apps"];
+    if (![rawApps isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray<LGSourceApp *> *apps = [NSMutableArray array];
+    for (id item in (NSArray *)rawApps) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *app = (NSDictionary *)item;
+        NSString *bundleId = [app[@"bundleIdentifier"] isKindOfClass:NSString.class] ? app[@"bundleIdentifier"] : nil;
+        if (!bundleId.length) continue;
+        LGSourceVersion *version = LGBestVersionForApp(app, baseURL);
+        if (!version) continue;
+        LGSourceApp *entry = [LGSourceApp new];
+        entry.bundleId = bundleId;
+        entry.name = [app[@"name"] isKindOfClass:NSString.class] && [app[@"name"] length] ? app[@"name"] : bundleId;
+        entry.developerName = [app[@"developerName"] isKindOfClass:NSString.class] ? app[@"developerName"] : @"";
+        entry.sourceName = sourceName ?: @"";
+        entry.iconURL = LGResolveURL(app[@"iconURL"], baseURL);
+        entry.summary = LGSourceText(app[@"localizedDescription"]);
+        if (!entry.summary.length) entry.summary = LGSourceText(app[@"description"]);
+        entry.subtitle = LGSourceText(app[@"subtitle"]);
+        id shots = app[@"screenshots"];
+        if ([shots isKindOfClass:NSDictionary.class]) {
+            entry.phoneScreenshots = LGSourceScreenshots(shots[@"iphone"], baseURL);
+            entry.padScreenshots = LGSourceScreenshots(shots[@"ipad"], baseURL);
+        } else {
+            entry.phoneScreenshots = LGSourceScreenshots(shots, baseURL);
+        }
+        if (!entry.phoneScreenshots.count) entry.phoneScreenshots = LGSourceScreenshots(app[@"screenshotURLs"], baseURL);
+        entry.latestVersion = version;
+        [apps addObject:entry];
+    }
+    return apps;
+}
+
+- (void)refreshWithCompletion:(void (^)(BOOL))completion {
+    if (self.loading) {
+        if (completion) completion(NO);
+        return;
+    }
+    NSArray<NSString *> *rawSources = LGSourceURLs();
+    self.hasConfiguredSources = rawSources.count > 0;
+    if (rawSources.count == 0) {
+        self.loading = NO;
+        self.apps = @[];
+        self.errors = @[@"请先在 LiveContainer 的 Sources 页面添加 AltStore / SideStore 源"];
+        [[NSNotificationCenter defaultCenter] postNotificationName:LGSourceManagerDidUpdateNotification object:self];
+        if (completion) completion(NO);
+        return;
+    }
+
+    self.loading = YES;
+    NSMutableDictionary<NSNumber *, NSArray<LGSourceApp *> *> *batches = [NSMutableDictionary new];
+    NSMutableArray<NSString *> *errors = [NSMutableArray array];
+    NSLock *lock = [NSLock new];
+    dispatch_group_t group = dispatch_group_create();
+
+    void (^finishSource)(NSData *, NSError *, NSURL *, NSUInteger) = ^(NSData *data, NSError *error, NSURL *url, NSUInteger index) {
+        NSError *parseError = nil;
+        NSArray<LGSourceApp *> *apps = nil;
+        if (!error) apps = LGParseSourceData(data, url, &parseError);
+        if (error || !apps) {
+            NSString *message = error.localizedDescription ?: parseError.localizedDescription ?: @"无法读取源";
+            [lock lock];
+            [errors addObject:[NSString stringWithFormat:@"%@：%@", url.host.length ? url.host : url.lastPathComponent, message]];
+            [lock unlock];
+        } else {
+            [lock lock];
+            batches[@(index)] = apps;
+            [lock unlock];
+        }
+        dispatch_group_leave(group);
+    };
+
+    for (NSUInteger index = 0; index < rawSources.count; index++) {
+        NSString *raw = rawSources[index];
+        NSURL *url = LGResolveURL(raw, nil);
+        if (!url) {
+            [lock lock];
+            [errors addObject:[NSString stringWithFormat:@"无效的源地址：%@", raw]];
+            [lock unlock];
+            continue;
+        }
+        dispatch_group_enter(group);
+        if (url.isFileURL) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *readError = nil;
+                NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&readError];
+                finishSource(data, readError, url, index);
+            });
+        } else {
+            NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+            request.timeoutInterval = 20.0;
+            NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                if (!error && [response isKindOfClass:NSHTTPURLResponse.class]) {
+                    NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
+                    if (status < 200 || status >= 300) {
+                        error = [NSError errorWithDomain:@"LCGridLayoutSource" code:status userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"HTTP %ld", (long)status]}];
+                    }
+                }
+                finishSource(data, error, response.URL ?: url, index);
+            }];
+            [task resume];
+        }
+    }
+
+    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        // Deterministic ties follow source preference, independent of network timing.
+        NSMutableArray *collected = [NSMutableArray new];
+        for (NSUInteger i = 0; i < rawSources.count; i++)
+            if (batches[@(i)]) [collected addObjectsFromArray:batches[@(i)]];
+        NSArray *apps = [LGMergeSources(collected) sortedArrayUsingComparator:^NSComparisonResult(LGSourceApp *a, LGSourceApp *b) {
+            NSComparisonResult order = [a.name localizedCaseInsensitiveCompare:b.name];
+            return order == NSOrderedSame ? [a.bundleId compare:b.bundleId] : order;
+        }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.apps = apps;
+            self.errors = errors;
+            self.loading = NO;
+            [[NSNotificationCenter defaultCenter] postNotificationName:LGSourceManagerDidUpdateNotification object:self];
+            if (completion) completion(apps.count > 0);
+        });
+    });
+}
+
+@end
