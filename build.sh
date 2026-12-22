@@ -39,6 +39,7 @@ xcrun --sdk iphoneos clang "${MAP_FLAGS[@]}" \
     -isysroot "${SDK_PATH}" \
     -fobjc-arc \
     -fblocks \
+    -current_version "${VERSION}" \
     -dynamiclib \
     -fvisibility=hidden \
     -install_name "@loader_path/${OUTPUT_NAME}.dylib" \
@@ -170,7 +171,12 @@ echo "🎉 .deb 插件包已生成: ${DEB_FILE} ($((DEB_SIZE / 1024)) KB)"
 # 7. 打包为一键导入的 .zip 压缩包 (包含 .dylib 与配套 .plist)
 ZIP_FILE="${SCRIPT_DIR}/${OUTPUT_NAME}.zip"
 echo "📦 正在打包为 .zip 插件压缩包..."
-(cd "${SCRIPT_DIR}" && zip -q -FS -9 "${ZIP_FILE}" "${OUTPUT_NAME}.dylib" "${OUTPUT_NAME}.plist")
+# Always replace the archive. zip -FS may reuse same-size entries within a timestamp tick.
+ZIP_TEMP="$(mktemp -d)"
+trap 'rm -rf "$ZIP_TEMP"' EXIT
+(cd "${SCRIPT_DIR}" && zip -q -9 "$ZIP_TEMP/package.zip" "${OUTPUT_NAME}.dylib" "${OUTPUT_NAME}.plist")
+unzip -p "$ZIP_TEMP/package.zip" "${OUTPUT_NAME}.dylib" | cmp - "$DYLIB_OUT"
+mv -f "$ZIP_TEMP/package.zip" "$ZIP_FILE"
 ZIP_SIZE=$(stat -f%z "${ZIP_FILE}" 2>/dev/null || echo "0")
 echo "🎉 .zip 插件包已生成: ${ZIP_FILE} ($((ZIP_SIZE / 1024)) KB)"
 

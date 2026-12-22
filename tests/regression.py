@@ -103,20 +103,28 @@ static void LGInteractionFeedback(id view) {}
 """ + extract('- (void)footerTapped:', '- (void)requestHiddenUnlock {') + r"""
 @end
 @interface UIProgressView : NSObject
-@property CGRect bounds;
-@property CGFloat alpha;
-@property BOOL clipsToBounds;
-@property (weak) UIProgressView *superview;
-- (CGRect)convertRect:(CGRect)rect toView:(id)view;
 @property(getter=isHidden) BOOL hidden;
 @property (weak) id window;
 @property float progress;
 @end
 @implementation UIProgressView
-- (CGRect)convertRect:(CGRect)rect toView:(id)view { return rect; }
 @end
-typedef UIProgressView UIView;
-typedef UIProgressView UIWindow;
+@interface UILabel : NSObject
+@property BOOL hidden, adjustsFontSizeToFitWidth;
+@property NSInteger textAlignment;
+@property(copy) NSString *text;
+@property(strong) id font;
+@end
+@implementation UILabel
+@end
+#define NSTextAlignmentRight 2
+#define UIFontWeightMedium 0
+@interface UIFont : NSObject
++ (id)monospacedDigitSystemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
+@end
+@implementation UIFont
++ (id)monospacedDigitSystemFontOfSize:(CGFloat)size weight:(CGFloat)weight { return nil; }
+@end
 @interface Panel : NSObject
 @property(strong) Panel *installHUD;
 @property(strong) UIProgressView *nativeInstallProgressView;
@@ -138,18 +146,23 @@ typedef UIProgressView UIWindow;
 """ + extract('- (void)lgPollNativeInstallProgress {', '- (void)lgEndProgressObservation {') + r"""
 @end
 @interface LGGridController : NSObject
-@property BOOL onAppsTab, layoutEditor, nativeMode, installHUD, importWasHidden, importEnded, needsReturnRefresh, showing;
-@property float value, importLastValue;
+@property BOOL onAppsTab, layoutEditor, nativeMode, installHUD, importWasHidden, importEnded, needsReturnRefresh;
+@property(strong) UILabel *importLabel;
+@property NSUInteger subviewsAdded;
+@property float importLastValue;
 @property double importLastChange;
 @property(strong) UIProgressView *importSource, *bar;
 @end
 @implementation LGGridController
 - (id)window { return self; }
-- (CGRect)bounds { return CGRectMake(0,0,390,840); }
-""" + extract("- (BOOL)lgNativeImportBarVisible {", "- (void)lgDisplayImport:") + r"""
+- (LGGridController *)panel { return self; }
+- (LGGridController *)view { return self; }
+- (void)setNeedsLayout {}
+- (void)addSubview:(id)view { self.subviewsAdded++; }
+- (BOOL)showing { return self.importLabel && !self.importLabel.hidden; }
 - (LGGridController *)viewIfLoaded { return self; }
 - (UIProgressView *)lgAppInstallBar { return self.bar; }
-- (void)lgDisplayImport:(BOOL)show value:(float)value { self.showing = show; self.value = value; }
+""" + extract("- (void)lgDisplayImport:(BOOL)show value:(float)value {", "- (void)lgSyncExternalImport") + r"""
 @end
 """ + extract("static NSHashTable<LGGridController *> *LGOverlays;", "// Only the tab bar controller knows") + r"""
 #undef CACurrentMediaTime
@@ -188,17 +201,14 @@ int main(int argc, const char **argv) {
         [installRoot addChild:unzip withPendingUnitCount:80];
         unzip.completedUnitCount = 50;
         pump();
-        check(grid.showing && fabs(grid.value-.4)<.001, @"无原生进度条时解压过半显示 40%");
+        check(grid.showing && [grid.importLabel.text isEqual:@"正在安装 40%"], @"无原生进度条时解压过半显示 40%");
         grid.bar = [UIProgressView new]; grid.bar.progress = .4;
         pump();
-        check(![grid lgNativeImportBarVisible], @"未挂载的 LC 进度条需要网格补显示");
-        grid.bar.window = grid; grid.bar.bounds = CGRectMake(0,0,390,2); grid.bar.alpha = 1;
-        check([grid lgNativeImportBarVisible], @"LC 导航栏已显示进度时不重复绘制");
-        UIView *navBar = [UIView new]; navBar.alpha = 1; navBar.hidden = YES;
-        grid.bar.superview = navBar;
-        check(![grid lgNativeImportBarVisible], @"导航栏隐藏时恢复网格进度");
-        navBar.hidden = NO;
-        check([grid lgNativeImportBarVisible], @"导航栏恢复时交回原生进度");
+        check(grid.showing && grid.subviewsAdded == 1, @"外部安装只创建百分比标签");
+        grid.bar.window = grid; pump();
+        check(grid.showing && grid.subviewsAdded == 1, @"LC 安装条挂载后网格不重复绘制");
+        grid.bar = [UIProgressView new]; grid.bar.progress = .4; pump();
+        check(grid.showing && grid.subviewsAdded == 1, @"重建导航栏时复用原百分比标签");
         grid.installHUD = YES;
         pump();
         check(!grid.showing, @"应用源 HUD 避免重复进度");
@@ -207,11 +217,11 @@ int main(int argc, const char **argv) {
         testTime = 1; pump(); testTime = 3; pump();
         grid.onAppsTab = YES;
         unzip.completedUnitCount = 100; pump();
-        check(grid.showing && fabs(grid.value-.8)<.001, @"切换标签后恢复到解压完成进度");
+        check(grid.showing && [grid.importLabel.text isEqual:@"正在安装 80%"], @"切换标签后恢复到解压完成进度");
         NSProgress *sign = [NSProgress discreteProgressWithTotalUnitCount:10];
         [installRoot addChild:sign withPendingUnitCount:20];
         sign.completedUnitCount = 10; pump();
-        check(grid.showing && grid.value == 1, @"真实签名子进度叠加至 100%");
+        check(grid.showing && [grid.importLabel.text isEqual:@"正在安装 100%"], @"真实签名子进度叠加至 100%");
         testTime = 4; pump();
         check(!grid.showing && !LGImportTimer && grid.needsReturnRefresh, @"完成后停表并请求刷新");
         NSProgress *cancel = [NSProgress discreteProgressWithTotalUnitCount:100];
@@ -302,9 +312,19 @@ int main(int argc, const char **argv) {
         NSSet *emptySessions = [NSSet set];
         check(LCShowInSidebar(YES, NO, LCSidebarRunning(@"A.app",@"A.app",nil,emptySessions)) &&
               !LCSidebarRunning(@"B.app",@"A.app",nil,emptySessions), @"单任务只识别当前隐藏应用，不依赖容器 UUID");
-        check(LCShowInSidebar(YES, NO, LCSidebarSingleGuestRunning(@"Hidden.app",@"org.example.hidden",@"org.example.hidden")) &&
-              LCShowInSidebar(YES, NO, LCSidebarSingleGuestRunning(@"Hidden.app",@"org.example.hidden",@"/Applications/Hidden.app")) &&
-              !LCSidebarSingleGuestRunning(@"Other.app",@"org.example.other",@"org.example.hidden"), @"单任务隐藏应用按 Bundle ID 或应用路径识别并显示");
+        LCInstalledAppRecord *original = [LCInstalledAppRecord new], *duplicate = [LCInstalledAppRecord new];
+        original.folderName = @"org.demo.app"; duplicate.folderName = @"org.demo_123.app";
+        original.info = duplicate.info = @{@"CFBundleIdentifier":@"org.demo"};
+        original.metadata = @{@"LCDataUUID":@"one"};
+        duplicate.metadata = @{@"LCContainers":@[@{@"folderName":@"two"}]};
+        NSArray *copies = @[original,duplicate];
+        check([LCSidebarGuestFolder(@[original],@"org.demo",nil) isEqual:original.folderName], @"单个应用兼容 Bundle ID");
+        check(!LCSidebarGuestFolder(copies,@"org.demo",nil), @"同包副本不能仅凭 Bundle ID 标记前台");
+        check([LCSidebarGuestFolder(copies,@"org.demo",@"two") isEqual:duplicate.folderName], @"同包按当前容器定位副本");
+        check([LCSidebarGuestFolder(copies,@"/Applications/org.demo_123.app",@"one") isEqual:duplicate.folderName], @"优先使用实际应用路径");
+        NSString *activeCopy = LCSidebarGuestFolder(copies,original.folderName,nil);
+        check(LCShowInSidebar(YES,YES,LCSidebarRunning(original.folderName,activeCopy,nil,emptySessions)) &&
+              !LCShowInSidebar(YES,YES,LCSidebarRunning(duplicate.folderName,activeCopy,nil,emptySessions)), @"同包只放行实际运行的隐藏或屏蔽副本");
         NSDictionary *multi = @{@"LCContainers":@[@{@"folderName":@"A"},@{@"folderName":@"B"},@"bad"]};
         NSSet *sessions = [NSSet setWithObject:@"B"];
         NSString *running = LCSidebarContainer(multi,@"A",sessions,nil);

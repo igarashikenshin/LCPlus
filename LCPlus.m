@@ -519,15 +519,30 @@ static BOOL LCSidebarRunning(NSString *app, NSString *singleGuest, NSString *con
     return container.length && [sessions containsObject:container];
 }
 
-static BOOL LCSidebarSingleGuestRunning(NSString *folder, NSString *bundleIdentifier, NSString *guestIdentity) {
-    if (!guestIdentity.length) return NO;
-    if ([folder isEqualToString:guestIdentity] ||
-        (bundleIdentifier.length && [bundleIdentifier isEqualToString:guestIdentity])) return YES;
-    NSString *guestName = guestIdentity.lastPathComponent;
-    if ([folder.lastPathComponent isEqualToString:guestName]) return YES;
-    NSString *folderStem = [folder.lastPathComponent stringByDeletingPathExtension];
-    NSString *guestStem = [guestName stringByDeletingPathExtension];
-    return folderStem.length && guestStem.length && [folderStem isEqualToString:guestStem];
+// lcGuestAppId is a bundle identifier, shared by every installed copy.
+// Resolve once before filtering hidden rows, never once per visible row.
+static NSString *LCSidebarGuestFolder(NSArray<LCInstalledAppRecord *> *records, NSString *identity, NSString *container) {
+    NSString *guest = identity.lastPathComponent;
+    if (!guest.length) return nil;
+    NSString *match = nil, *owner = nil;
+    NSUInteger matches = 0, owners = 0;
+    for (LCInstalledAppRecord *record in records) {
+        if (record.ambiguous) continue;
+        NSString *folder = record.folderName;
+        if ([folder isEqual:guest]) return folder;
+        if (container.length && [LCContainerNames(record.metadata) containsObject:container]) {
+            owner = folder;
+            owners++;
+        }
+        if ([record.info[@"CFBundleIdentifier"] isEqual:guest] ||
+            [record.metadata[@"LCOrignalBundleIdentifier"] isEqual:guest] ||
+            [folder.stringByDeletingPathExtension isEqual:guest]) {
+            match = folder;
+            matches++;
+        }
+    }
+    if (owners == 1) return owner;
+    return matches == 1 ? match : nil;
 }
 
 static BOOL LCShowInSidebar(BOOL hidden, BOOL blocked, BOOL running) {
@@ -952,6 +967,7 @@ static void LCApplyScreenScaleNow(void) {
 // MARK: - LCPlusAppInfo 实现
 
 @interface LCPlusAppInfo ()
+@property(nonatomic) BOOL singleGuestActive;
 @property(nonatomic, copy) NSString *gridKey;
 @property(nonatomic) BOOL lcHidden;
 @end
@@ -1772,7 +1788,7 @@ static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CG
 @property (nonatomic, copy, nullable) void (^onOpenSettings)(void);
 @property (nonatomic, copy, nullable) void (^onUserInteraction)(void);
 
-- (void)reloadWithApps:(NSArray<LCPlusAppInfo *> *)apps runningFolder:(NSString *)runningFolder foregroundUUID:(nullable NSString *)foregroundUUID runningUUIDs:(nullable NSSet<NSString *> *)runningUUIDs;
+- (void)reloadWithApps:(NSArray<LCPlusAppInfo *> *)apps foregroundUUID:(nullable NSString *)foregroundUUID runningUUIDs:(nullable NSSet<NSString *> *)runningUUIDs;
 - (void)playEntranceWaveFromRight:(BOOL)fromRight;
 - (void)setAutoRotateEnabled:(BOOL)enabled;
 - (void)setAutoRotateRowHidden:(BOOL)hidden;
@@ -2289,7 +2305,7 @@ static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CG
     _pipActionTitleLabel.text = active ? @"退出画中画" : @"画中画";
 }
 
-- (void)reloadWithApps:(NSArray<LCPlusAppInfo *> *)apps runningFolder:(NSString *)runningFolder foregroundUUID:(nullable NSString *)foregroundUUID runningUUIDs:(nullable NSSet<NSString *> *)runningUUIDs {
+- (void)reloadWithApps:(NSArray<LCPlusAppInfo *> *)apps foregroundUUID:(nullable NSString *)foregroundUUID runningUUIDs:(nullable NSSet<NSString *> *)runningUUIDs {
     for (UIView *sub in [_stackView.arrangedSubviews copy]) {
         [_stackView removeArrangedSubview:sub];
         [sub removeFromSuperview];
@@ -2311,10 +2327,10 @@ static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CG
                 else if ([runningUUIDs containsObject:b.dataUUID]) rankB = 1;
                 else if ([pinnedFolders containsObject:b.folderName]) rankB = 2;
             } else {
-                if (LCSidebarSingleGuestRunning(a.folderName, a.bundleIdentifier, runningFolder)) rankA = 0;
+                if (a.singleGuestActive) rankA = 0;
                 else if ([pinnedFolders containsObject:a.folderName]) rankA = 2;
 
-                if (LCSidebarSingleGuestRunning(b.folderName, b.bundleIdentifier, runningFolder)) rankB = 0;
+                if (b.singleGuestActive) rankB = 0;
                 else if ([pinnedFolders containsObject:b.folderName]) rankB = 2;
             }
             if (rankA != rankB) return rankA < rankB ? NSOrderedAscending : NSOrderedDescending;
@@ -2338,7 +2354,7 @@ static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CG
             isForeground = (foregroundUUID.length > 0 && app.dataUUID.length > 0 && [app.dataUUID isEqualToString:foregroundUUID]);
             isRunning = isForeground || (app.dataUUID.length > 0 && [runningUUIDs containsObject:app.dataUUID]);
         } else {
-            isForeground = LCSidebarSingleGuestRunning(app.folderName, app.bundleIdentifier, runningFolder);
+            isForeground = app.singleGuestActive;
             isRunning = isForeground;
         }
         BOOL isPinned = [pinnedFolders containsObject:app.folderName];
@@ -2808,7 +2824,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"LCPlus 设置";
+    self.title = @"LCPlus 设置 · v" LCPLUS_VERSION;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"完成"
                                                                               style:UIBarButtonItemStyleDone
                                                                              target:self
@@ -3994,7 +4010,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     }
     if (foregroundUUID.length && ![runningUUIDs containsObject:foregroundUUID]) foregroundUUID = nil;
 
-    // 隐藏应用如已手动屏蔽，运行时也不进入侧边栏。
+    // 运行中的应用仍可从侧边栏切回。
     NSArray<LCPlusAppInfo *> *apps = [LCPlus scanInstalledAppsIncludingBlocked:YES includeHidden:YES
         sidebarRunningUUIDs:runningUUIDs singleGuest:gIsMultitaskHostMode ? nil : runningFolder focusedUUID:foregroundUUID];
     [self.drawerView setAutoRotateRowHidden:gIsMultitaskHostMode];
@@ -4012,7 +4028,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     [self.drawerView setScreenScale:currentScale];
     [self.drawerView setPiPActive:[[LCPictureInPictureManager sharedManager] isPiPActive]];
     [self.drawerView setTrueFullscreenActive:[self isActiveMultitaskTrueFullscreen]];
-    [self.drawerView reloadWithApps:apps runningFolder:runningFolder foregroundUUID:foregroundUUID runningUUIDs:runningUUIDs];
+    [self.drawerView reloadWithApps:apps foregroundUUID:foregroundUUID runningUUIDs:runningUUIDs];
 }
 
 - (NSArray<UIViewController *> *)allActiveDecoratedSceneVCs {
@@ -4441,6 +4457,8 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     NSArray<LCInstalledAppRecord *> *records = LCEnumerateInstalledApps(roots, NULL);
     NSMutableArray<LCPlusAppInfo *> *results = [NSMutableArray array];
     NSSet<NSString *> *manualHidden = LCSharedHiddenFoldersSet();
+    NSString *activeFolder = singleGuest.length
+        ? LCSidebarGuestFolder(records, singleGuest, NSHomeDirectory().lastPathComponent) : nil;
 
     for (LCInstalledAppRecord *record in records) {
         if (record.ambiguous) continue;
@@ -4460,9 +4478,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         BOOL include = YES;
         if (runningUUIDs) {
             dataUUID = LCSidebarContainer(lcInfo, dataUUID, runningUUIDs, focusedUUID);
-            BOOL running = singleGuest.length
-                ? LCSidebarSingleGuestRunning(item, plist[@"CFBundleIdentifier"], singleGuest)
-                : LCSidebarRunning(item, nil, dataUUID, runningUUIDs);
+            BOOL running = LCSidebarRunning(item, activeFolder, dataUUID, runningUUIDs);
             include = LCShowInSidebar(lcHidden, manualBlocked, running);
         } else {
             if (lcHidden && !includeHidden) include = NO;
@@ -4477,6 +4493,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
                                                                       dataUUID:dataUUID
                                                                           icon:icon
                                                                   isJITEnabled:isJIT];
+        info.singleGuestActive = [item isEqual:activeFolder];
         info.bundleIdentifier = [plist[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? plist[@"CFBundleIdentifier"] : @"";
         if (includeBlocked && !runningUUIDs) {
             info.gridKey = [NSString stringWithFormat:@"%@:%@:%@", record.shared ? @"shared" : @"local", plist[@"CFBundleIdentifier"] ?: @"", item];
@@ -5322,6 +5339,13 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
 }
 
 + (NSString *)currentGuestFolderName {
+    // LC installs both local and shared copies under Applications/<folder>.app.
+    NSString *bundle = NSBundle.mainBundle.bundlePath;
+    if ([bundle.pathExtension isEqual:@"app"] &&
+        [bundle.stringByDeletingLastPathComponent.lastPathComponent isEqual:@"Applications"]) {
+        return bundle.lastPathComponent;
+    }
+
     // 1. 环境变量
     const char *envAppId = getenv("LC_APP_ID");
     if (envAppId && strlen(envAppId) > 0) {
@@ -8047,7 +8071,6 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 @property(nonatomic, weak) UIViewController *progressInjector;
 @property(nonatomic, weak) UIProgressView *importSource;
 @property(nonatomic) CFTimeInterval importMissingSince;
-@property(nonatomic, strong) UIProgressView *importBar;
 @property(nonatomic, strong) UILabel *importLabel;
 @property(nonatomic) BOOL importWasHidden, importEnded;
 @property(nonatomic) float importLastValue;
@@ -8602,7 +8625,6 @@ static void LGObserveImport(NSProgress *progress);
     CGFloat right = w - inset - (self.layoutButton.hidden ? 0 : 76);
     if (importing) {
         self.importLabel.frame = CGRectMake(MAX(inset, right - 118), top + 13, MIN(118, MAX(0, right - inset)), titleHeight);
-        self.importBar.frame = CGRectMake(inset, top + 4, MAX(0, w - 2 * inset), 4);
     }
     CGFloat buttonWidth = (self.layoutButton.hidden ? 0 : 76) + (importing ? 124 : 0);
     CGRect titleFrame = CGRectMake(inset, top + 13, MAX(0, w - inset * 2 - buttonWidth), titleHeight);
@@ -9186,37 +9208,21 @@ static void LGObserveImport(NSProgress *progress);
     return LGProgressViewInView(nav);
 }
 
-// LC can update a detached progress view. Only a bar actually on screen
-// replaces the grid's bar. The percentage label tracks the import either way.
-- (BOOL)lgNativeImportBarVisible {
-    UIProgressView *bar = self.importSource;
-    UIWindow *window = self.viewIfLoaded.window;
-    if (!window || bar.window != window || CGRectIsEmpty(bar.bounds)) return NO;
-    CGRect rect = [bar convertRect:bar.bounds toView:window];
-    for (UIView *view = bar; view; view = view.superview) {
-        if (view.hidden || view.alpha <= 0.01) return NO;
-        if (view.clipsToBounds) rect = CGRectIntersection(rect, [view convertRect:view.bounds toView:window]);
-    }
-    return CGRectIntersectsRect(window.bounds, rect);
-}
-
+// LC owns the navigation bar. A percentage stays visible even if SwiftUI
+// replaces its progress view or fails to attach it during an external import.
 - (void)lgDisplayImport:(BOOL)show value:(float)value {
     BOOL active = self.importLabel && !self.importLabel.hidden;
-    if (show && !self.importBar) {
-        self.importBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-        self.importBar.accessibilityLabel = @"安装进度";
+    if (show && !self.importLabel) {
         self.importLabel = [UILabel new];
         self.importLabel.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightMedium];
         self.importLabel.textAlignment = NSTextAlignmentRight;
         self.importLabel.adjustsFontSizeToFitWidth = YES;
-        [self.panel addSubview:self.importBar];
         [self.panel addSubview:self.importLabel];
     }
-    if (show && (!active || value != self.importBar.progress)) {
-        self.importLabel.text = value > 0 ? [NSString stringWithFormat:@"正在安装 %.0f%%", value * 100] : @"正在处理安装包…";
-        [self.importBar setProgress:value animated:active && value > self.importBar.progress && !UIAccessibilityIsReduceMotionEnabled()];
+    if (show) {
+        NSString *text = value > 0 ? [NSString stringWithFormat:@"正在安装 %.0f%%", value * 100] : @"正在处理安装包…";
+        if (![self.importLabel.text isEqual:text]) self.importLabel.text = text;
     }
-    self.importBar.hidden = !show || [self lgNativeImportBarVisible];
     if (show != active) {
         self.importLabel.hidden = !show;
         [self.view setNeedsLayout];
