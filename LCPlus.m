@@ -29,6 +29,8 @@
 #import <signal.h>
 #import <unistd.h>
 
+static void LGNotifyPreferencesDidChange(NSString *kind);
+
 @interface UIDocumentPickerViewController (LCModernCompatibility)
 - (instancetype)initForOpeningContentTypes:(NSArray *)types;
 @end
@@ -3065,12 +3067,15 @@ static void LCReleaseModalHostWindowIfUnused(void);
     [self presentViewController:alert animated:YES completion:nil];
 }
 static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
+    // Keep this list identical to the actual preference constants. A previous
+    // backup used display labels for followSort and lastAutomaticSort, so those
+    // values were silently skipped during restore.
     return @[@"LCGridLayout.titleX", @"LCGridLayout.titleFont", @"LCGridLayout.columns",
-             @"LCGridLayout.showNames", @"LCGridLayout.allowNativeList", @"LCGridLayout.compactTop",
+             @"LCGridLayout.showNames", @"LCGridLayout.nativeList", @"LCGridLayout.compactTop",
              @"LCGridLayout.order", @"LCGridLayout.spaces", @"LCGridLayout.iconScale",
              @"LCGridLayout.appearance", @"LCGridLayout.customizations", @"LCGridLayout.allowNativeList",
-             @"LCGridLayout.followSort", @"LCGridLayout.manualPinned", @"LCGridLayout.manualOrigin",
-             @"LCGridLayout.lastAutomatic", @"LCGridLayout.folders"];
+             @"LCGridLayout.followLCSort", @"LCGridLayout.manualPinned", @"LCGridLayout.manualOrigin",
+             @"LCGridLayout.lastAutomaticSort", @"LCGridLayout.folders"];
 }
 - (NSDictionary *)backupPayload {
     NSMutableDictionary *defaults = [NSMutableDictionary new];
@@ -3148,7 +3153,8 @@ static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
         }
     }
     [s_tweakIconCache removeAllObjects];
-    [self showAlertTitle:@"恢复完成" message:@"LCPlus 设置已恢复，网格将在下次打开时应用。"];
+    LGNotifyPreferencesDidChange(@"restore");
+    [self showAlertTitle:@"恢复完成" message:@"LCPlus 设置已恢复，网格顺序和文件夹会立即更新。"];
 }
 - (void)presentCleanupChoices {
     BOOL grid = LGPreferencesUIAvailable();
