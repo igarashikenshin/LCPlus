@@ -2844,7 +2844,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"LCPlus 设置 · v" LCPLUS_VERSION;
+    self.title = @"LCPlus 设置";
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"完成"
                                                                               style:UIBarButtonItemStyleDone
                                                                              target:self
@@ -2887,6 +2887,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 3) return 3;
     if (section == 1 && !LGPreferencesUIAvailable()) return 1;
+    if (section == 4) return 1;
     return 2;
 }
 
@@ -2979,10 +2980,6 @@ static void LCReleaseModalHostWindowIfUnused(void);
         sw.on = _hideMultitaskWindowBar;
         [sw addTarget:self action:@selector(handleHideMultitaskWindowBarChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
-    } else if (indexPath.section == 4 && indexPath.row == 0) {
-        cell.textLabel.text = @"插件版本";
-        cell.detailTextLabel.text = @LCPLUS_VERSION;
-        cell.imageView.image = [UIImage systemImageNamed:@"info.circle"];
     } else if (indexPath.section == 4) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"项目仓库";
