@@ -6629,6 +6629,34 @@ static void LGChooseSort(NSString *mode) {
     LGNotifyPreferencesDidChange(@"sort");
 }
 
+static NSDictionary *LGCustomization(LGEntry *entry);
+static void LGPruneOrphanedCustomizations(NSArray<LGEntry *> *entries) {
+    NSMutableSet *valid = [NSMutableSet setWithCapacity:entries.count];
+    NSMutableSet *icons = [NSMutableSet new];
+    for (LGEntry *entry in entries) {
+        NSString *key = LGCustomizationKey(entry);
+        [valid addObject:key];
+        id icon = [LGCustomization(entry)[@"icon"] isKindOfClass:NSString.class] ? LGCustomization(entry)[@"icon"] : nil;
+        if (icon) [icons addObject:icon];
+    }
+    NSMutableDictionary *all = [[NSUserDefaults.standardUserDefaults dictionaryForKey:LGCustomizations] mutableCopy];
+    if (!all.count) return;
+    BOOL changed = NO;
+    for (NSString *key in [all.allKeys copy]) {
+        if (![valid containsObject:key]) {
+            [all removeObjectForKey:key];
+            changed = YES;
+        }
+    }
+    if (changed) [NSUserDefaults.standardUserDefaults setObject:all forKey:LGCustomizations];
+    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *dir = [support URLByAppendingPathComponent:@"LCGridLayout/Icons" isDirectory:YES];
+    for (NSURL *url in [NSFileManager.defaultManager contentsOfDirectoryAtURL:dir includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] ?: @[]) {
+        if ([url.pathExtension.lowercaseString isEqual:@"png"] && ![icons containsObject:url.lastPathComponent])
+            [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+    }
+}
+
 static NSDictionary *LGCustomization(LGEntry *entry) {
     id value = [NSUserDefaults.standardUserDefaults dictionaryForKey:LGCustomizations][LGCustomizationKey(entry)];
     return [value isKindOfClass:NSDictionary.class] ? value : @{};
@@ -7118,7 +7146,7 @@ static void LGTrimRenderedIcons(NSURL *directory, NSUInteger maxFiles, unsigned 
         _memory.countLimit = 150;
         _memory.totalCostLimit = 32 * 1024 * 1024;
         _ioQueue = dispatch_queue_create("LCGridLayout.icon-cache", DISPATCH_QUEUE_SERIAL);
-        dispatch_async(_ioQueue, ^{ LGTrimRenderedIcons(directory, 512, 64*1024*1024); });
+        dispatch_async(_ioQueue, ^{ LGTrimRenderedIcons(directory, 256, 16*1024*1024); });
     }
     return self;
 }
@@ -7154,7 +7182,7 @@ static void LGTrimRenderedIcons(NSURL *directory, NSUInteger maxFiles, unsigned 
             BOOL saved = LGWriteRenderedPNG(pixels, url);
             CGImageRelease(pixels);
             if (!saved) dispatch_async(dispatch_get_main_queue(), ^{ LGLog(@"Rendered icon cache write failed; memory image retained"); });
-            LGTrimRenderedIcons(self.directory, 512, 64*1024*1024);
+            LGTrimRenderedIcons(self.directory, 256, 16*1024*1024);
         }
     });
 }
@@ -9600,6 +9628,7 @@ static void LGObserveImport(NSProgress *progress);
         // 手动屏蔽只作用于 LCPlus 侧边栏；主页网格始终展示应用。
         if (!entry.hidden || LGSessionHiddenUnlocked) [visible addObject:entry];
     }
+    LGPruneOrphanedCustomizations(all);
     self.allEntriesByKey = byKey;
     self.entries = visible;
     if (!self.followSort && !LGHasLayout(NSUserDefaults.standardUserDefaults)) {
