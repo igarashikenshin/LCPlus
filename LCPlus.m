@@ -30,6 +30,7 @@
 #import <unistd.h>
 
 static void LGNotifyPreferencesDidChange(NSString *kind);
+static NSUserDefaults *LGSortStore(void);
 
 @interface UIDocumentPickerViewController (LCModernCompatibility)
 - (instancetype)initForOpeningContentTypes:(NSArray *)types;
@@ -3099,6 +3100,12 @@ static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
                                       @"defaults":defaults, @"icons":files} mutableCopy];
     NSDictionary *shared = LCLoadSharedConfig();
     if (shared) payload[@"shared"] = shared;
+    // LCAppSortType lives in LiveContainer's app group defaults, outside the
+    // plugin defaults copied above. Without it, LC immediately takes control
+    // of the restored pages on the next refresh.
+    NSUserDefaults *lcSort = LGSortStore();
+    NSString *sortType = [lcSort stringForKey:@"LCAppSortType"];
+    if (sortType.length) payload[@"lcAppSortType"] = sortType;
     return payload;
 }
 - (void)exportBackup {
@@ -3140,6 +3147,11 @@ static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
     }
     NSDictionary *shared = payload[@"shared"];
     if ([shared isKindOfClass:NSDictionary.class]) LCSaveSharedConfigDict(shared);
+    NSString *lcSortType = payload[@"lcAppSortType"];
+    if ([lcSortType isKindOfClass:NSString.class] && [@[@"default", @"alphabetical", @"reverse_alphabetical", @"last_launched", @"installationDate", @"custom"] containsObject:lcSortType]) {
+        [LGSortStore() setObject:lcSortType forKey:@"LCAppSortType"];
+        [LGSortStore() synchronize];
+    }
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     NSURL *icons = [support URLByAppendingPathComponent:@"LCGridLayout/Icons" isDirectory:YES];
     [NSFileManager.defaultManager createDirectoryAtURL:icons withIntermediateDirectories:YES attributes:nil error:nil];
