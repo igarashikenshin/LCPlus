@@ -31,6 +31,7 @@
 
 static void LGNotifyPreferencesDidChange(NSString *kind);
 static NSUserDefaults *LGSortStore(void);
+static NSArray<NSString *> *LGGridPreferenceKeys(void);
 
 @interface UIDocumentPickerViewController (LCModernCompatibility)
 - (instancetype)initForOpeningContentTypes:(NSArray *)types;
@@ -3067,20 +3068,9 @@ static void LCReleaseModalHostWindowIfUnused(void);
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
-    // Keep this list identical to the actual preference constants. A previous
-    // backup used display labels for followSort and lastAutomaticSort, so those
-    // values were silently skipped during restore.
-    return @[@"LCGridLayout.titleX", @"LCGridLayout.titleFont", @"LCGridLayout.columns",
-             @"LCGridLayout.showNames", @"LCGridLayout.nativeList", @"LCGridLayout.compactTop",
-             @"LCGridLayout.order", @"LCGridLayout.spaces", @"LCGridLayout.iconScale",
-             @"LCGridLayout.appearance", @"LCGridLayout.customizations", @"LCGridLayout.allowNativeList",
-             @"LCGridLayout.followLCSort", @"LCGridLayout.manualPinned", @"LCGridLayout.manualOrigin",
-             @"LCGridLayout.lastAutomaticSort", @"LCGridLayout.folders"];
-}
 - (NSDictionary *)backupPayload {
     NSMutableDictionary *defaults = [NSMutableDictionary new];
-    for (NSString *key in LCBackupDefaultsKeys()) {
+    for (NSString *key in LGGridPreferenceKeys()) {
         id value = [NSUserDefaults.standardUserDefaults objectForKey:key];
         if (value) defaults[key] = value;
     }
@@ -3141,8 +3131,12 @@ static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
     if (![payload[@"format"] isEqual:@"LCPlusBackup"] || ![payload[@"defaults"] isKindOfClass:NSDictionary.class]) {
         [self showAlertTitle:@"恢复失败" message:@"这不是有效的 LCPlus 设置备份。"]; return;
     }
-    for (NSString *key in LCBackupDefaultsKeys()) {
-        id value = payload[@"defaults"][key];
+    // Restore is a replacement, not a merge. Leaving keys that are absent from
+    // the backup makes old layout and sorting state leak into the restored grid.
+    for (NSString *key in LGGridPreferenceKeys()) [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
+    NSDictionary *savedDefaults = payload[@"defaults"];
+    for (NSString *key in LGGridPreferenceKeys()) {
+        id value = savedDefaults[key];
         if (value) [NSUserDefaults.standardUserDefaults setObject:value forKey:key];
     }
     NSDictionary *shared = payload[@"shared"];
@@ -3150,13 +3144,18 @@ static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
     NSString *lcSortType = payload[@"lcAppSortType"];
     if ([lcSortType isKindOfClass:NSString.class] && [@[@"default", @"alphabetical", @"reverse_alphabetical", @"last_launched", @"installationDate", @"custom"] containsObject:lcSortType]) {
         [LGSortStore() setObject:lcSortType forKey:@"LCAppSortType"];
-        [LGSortStore() synchronize];
     }
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
-    NSURL *icons = [support URLByAppendingPathComponent:@"LCGridLayout/Icons" isDirectory:YES];
+    NSURL *pluginRoot = [support URLByAppendingPathComponent:@"LCGridLayout" isDirectory:YES];
+    NSURL *icons = [pluginRoot URLByAppendingPathComponent:@"Icons" isDirectory:YES];
+    // Remove files absent from the backup so a restore cannot retain stale
+    // custom icons or a previous background.
+    [NSFileManager.defaultManager removeItemAtURL:icons error:nil];
+    [NSFileManager.defaultManager removeItemAtURL:[pluginRoot URLByAppendingPathComponent:@"background.jpg"] error:nil];
     [NSFileManager.defaultManager createDirectoryAtURL:icons withIntermediateDirectories:YES attributes:nil error:nil];
-    for (NSString *name in payload[@"icons"]) {
-        NSData *data = payload[@"icons"][name];
+    NSDictionary *savedFiles = [payload[@"icons"] isKindOfClass:NSDictionary.class] ? payload[@"icons"] : @{};
+    for (NSString *name in savedFiles) {
+        NSData *data = savedFiles[name];
         if (![data isKindOfClass:NSData.class]) continue;
         if ([name isEqual:@"__background.jpg"]) {
             [data writeToURL:[support URLByAppendingPathComponent:@"LCGridLayout/background.jpg"] options:NSDataWritingAtomic error:nil];
@@ -6049,6 +6048,17 @@ static NSString *const LGIconScale = @"LCGridLayout.iconScale";
 static NSString *const LGAppearance = @"LCGridLayout.appearance";
 static NSString *const LGCustomizations = @"LCGridLayout.customizations";
 static NSString *const LGAllowNativeList = @"LCGridLayout.allowNativeList";
+static NSArray<NSString *> *LGGridPreferenceKeys(void) {
+    static NSArray<NSString *> *keys;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @[@"LCGridLayout.titleX", @"LCGridLayout.titleFont", LGColumns, LGNames,
+                 LGNative, LGCompactTop, LGOrder, LGSpaces, LGIconScale, LGAppearance,
+                 LGCustomizations, LGAllowNativeList, LGFollowSort, LGManualPinned,
+                 LGManualOrigin, LGLastAutomatic, LGFolders];
+    });
+    return keys;
+}
 static NSString *const LGPreferencesDidChangeNotification = @"LCGridLayoutPreferencesDidChange";
 static CFTimeInterval LGStartTime;
 // Mode is shared by rebuilt overlays, but never restored across process launches.
@@ -12902,12 +12912,12 @@ __attribute__((constructor)) static void LGInitialize(void) {
 // Only plugin-owned data. Keep LiveContainer preferences, app bundles, data,
 // source URLs, active downloads and the shared system URL cache untouched.
 static void LGResetGridDefaults(NSUserDefaults *defaults, BOOL reset) {
-    [defaults removeObjectForKey:LGTitleX];
-    [defaults removeObjectForKey:LGTitleFont];
-    if (!reset) return;
-    for (NSString *key in @[LGColumns, LGNames, LGNative, LGCompactTop, LGOrder, LGSpaces,
-                            LGIconScale, LGAppearance, LGCustomizations, LGAllowNativeList, LGFollowSort, LGManualPinned, LGManualOrigin, LGLastAutomatic, LGFolders])
-        [defaults removeObjectForKey:key];
+    if (!reset) {
+        [defaults removeObjectForKey:LGTitleX];
+        [defaults removeObjectForKey:LGTitleFont];
+        return;
+    }
+    for (NSString *key in LGGridPreferenceKeys()) [defaults removeObjectForKey:key];
 }
 
 static BOOL LGRemovePluginItem(NSURL *url) {
