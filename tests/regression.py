@@ -21,7 +21,7 @@ def extract(start, end, grid=grid):
         raise SystemExit(2) from None
 
 
-config = extract("static NSString *const LCPlusConfigDidChangeNotification", "static NSArray<NSUserDefaults *> *LCPersistentDefaultsStores(", core) + r"""
+config = extract("static NSString *const LCPlusConfigDidChangeNotification", "static id LGGet(id object, NSString *selector);", core) + r"""
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -51,20 +51,24 @@ program = r"""
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 """ + extract('static CGPoint LCBeadDragCenter(', '@interface LCPlusBeadView') + extract('static CGRect LCDrawerFrame(', '@implementation LCPlusOverlayController {') + extract('static BOOL LGKeepPage(', 'static CGFloat LGIconSide(') + config + extract('static NSString *const LGColumns', 'static CFTimeInterval LGStartTime') + extract('static void LGResetGridDefaults(', 'void LGClearPluginStorage(') + extract('static id LCPreferenceValueWithLegacyKey(', 'static NSDictionary<NSString *, NSNumber *> *LCSharedFolderNumberMap',core) + '\n' + extract(
+    'static NSSet *LGReferencedIcons(NSDictionary *customizations) {', 'static void LGPruneOrphanedCustomizations(') + extract(
     '@interface LGEntry :', 'static NSUserDefaults *LGHostPreferences(') + extract(
     'static NSURL *LGIconURLUnderSupport(NSURL *support, id filename) {', 'static NSURL *LGCustomIconURL(') + extract(
+    'static BOOL LGBackupFilesValid(', '- (NSDictionary *)backupPayload {') + extract(
     'static BOOL LGValidCustomName(id name) {', 'static NSDictionary *LGNativeCustomization(') + extract(
     'static NSSet<NSString *> *LCSharedHiddenFoldersSet(', '// 多任务模式下是否隐藏',core) + r"""
 @interface LCPlusAppInfo : NSObject
+@property(copy) NSString *folderName, *dataUUID;
+@property BOOL singleGuestActive;
 @property(copy) NSString *gridKey;
 @property BOOL lcHidden;
 @end
 @implementation LCPlusAppInfo
 @end
-""" + extract('static NSArray *LCBlockingSections(', '@interface LCPlusBlockedAppsViewController',core) + extract(
+""" + extract('static NSArray *LCSidebarGroups(', '// MARK: - 单任务悬浮微珠视图') + extract('static NSArray *LCBlockingSections(', '@interface LCPlusBlockedAppsViewController',core) + extract(
     'static BOOL LGIconRequestMatches(', '\n}',grid) + '\n}\n' + extract(
     'typedef NS_ENUM(NSInteger, LGImportState)', 'static NSString *LGTitle(void);') + extract(
-    'static NSString *LGValidatedSort(', 'static NSDictionary *LGSortPreferences(') + extract(
+    'static NSString *LGValidatedSort(NSString *mode) {', 'static NSDictionary *LGSortPreferences(') + extract(
     'static NSUInteger LGSpaceIndex(', 'static NSUInteger LGCountHidden') + extract(
     'static BOOL LGSourceHasUpdateForEntry(', '#pragma mark - Final rendered icon cache') + r"""
 """ + extract('static NSUInteger LGNextTapCount(', 'static UIUserInterfaceStyle LGPreferredAppearance(') + r"""
@@ -353,6 +357,20 @@ int main(int argc, const char **argv) {
         installed.version = @"2.0"; installed.buildVersion = @"11";
         check(LGSourceHasUpdateForEntry(b, installed), @"单独给出 build 12 可以检测更新");
         check(LGSourceHasUpdateForEntry(a, installed), [NSString stringWithFormat:@"同源 10、12 对本地 11，选中了 %@", a.latestVersion.buildVersion]);
+        {
+            LGSourceApp *fresh = [LGSourceApp new], *other = [LGSourceApp new], *latest = [LGSourceApp new];
+            fresh.bundleId = @"free.a"; other.bundleId = @"free.b"; latest.bundleId = @"latest";
+            other.developerName = @"Studio"; latest.latestVersion = LGBestVersionForApp(@{@"versions":@[first]},base);
+            NSArray *source = @[fresh,latest,other,a];
+            NSDictionary *localApps = @{a.bundleId:installed, latest.bundleId:installed};
+            NSUInteger up, available;
+            check([LGSourceRows(source,localApps,@"",&up,&available) isEqual:@[a,fresh,other,latest]] &&
+                  up==1 && available==2, @"应用源保留组内顺序，优先更新，再显示可安装和最新");
+            check([LGSourceRows(source,localApps,@"studio",&up,&available) isEqual:@[other]] &&
+                  up==0 && available==1, @"按开发者筛选后重新计算分组");
+            check(!LGSourceRows(source,localApps,@"absent",&up,&available).count && !up && !available,
+                  @"空搜索结果清除分组计数");
+        }
         a.latestVersion = LGBestVersionForApp(@{@"versions":@[first]},base);
         LGSourceApp *ab = LGMergeSources(@[a,b]).firstObject, *ba = LGMergeSources(@[b,a]).firstObject;
         check(LGSourceHasUpdateForEntry(ab,installed) && LGSourceHasUpdateForEntry(ba,installed), [NSString stringWithFormat:@"跨源两种顺序分别选中 %@、%@",ab.latestVersion.buildVersion, ba.latestVersion.buildVersion]);
@@ -434,6 +452,10 @@ int main(int argc, const char **argv) {
         check([LGSortedEntries(@[secret,two,ten,one],@"alphabetical",@[]) isEqual:@[one,two,ten,secret]], @"LC 名称自然排序，隐藏应用单独排在末尾");
         one.originalName = one.name;
         one.name = @"ZZZ";
+        check(LGGridSearch(apps,@"")==apps, @"清空搜索直接复用原列表");
+        check([LGGridSearch(apps,@"zzz") isEqual:@[one]] && [LGGridSearch(apps,one.originalName) containsObject:one],
+              @"别名和原名称均可检索");
+        check(![LGGridSearch(@[secret],secret.name) count] && secret.name.length, @"全局搜索排除隐藏应用");
         check([LGSortedEntries(apps,@"alphabetical",@[]).firstObject isEqual:one], @"网格别名不改变 LC 名称排序");
         one.name = one.originalName;
         check([LGSortedEntries(apps,@"reverse_alphabetical",@[]) isEqual:@[ten,two,one]], @"LC 名称倒序");
@@ -448,6 +470,15 @@ int main(int argc, const char **argv) {
         check([LGNativeCustomizationKey(@"/Documents/Applications/one.app",@"id") isEqual:LGAppKey(NO,@"id",@"one.app")] &&
               ![LGAppKey(NO,@"id",@"one.app") isEqual:LGAppKey(NO,@"id",@"one_2.app")], @"同包副本外观互不影响");
         NSURL *hostSupport = [NSURL fileURLWithPath:@"/host/Library/Application Support" isDirectory:YES];
+        {
+            NSSet *icons = [NSSet setWithObject:@"icon.png"];
+            NSData *bytes = [@"bytes" dataUsingEncoding:NSUTF8StringEncoding];
+            check(LGBackupFilesValid(@{@"icon.png":bytes},icons,hostSupport) &&
+                  LGBackupFilesValid(@{},[NSSet set],hostSupport), @"备份可包含引用图标或无图片");
+            check(!LGBackupFilesValid(@{},icons,hostSupport) &&
+                  !LGBackupFilesValid(@{@"icon.png":NSData.data},icons,hostSupport), @"缺失或空图标拒绝恢复");
+            check(!LGBackupFilesValid(@{@"__background.jpg":@42},[NSSet set],hostSupport), @"拒绝错误类型的背景数据");
+        }
         check([LGIconURLUnderSupport(hostSupport,@"icon.png").path isEqual:@"/host/Library/Application Support/LCGridLayout/Icons/icon.png"] &&
               !LGIconURLUnderSupport(hostSupport,@"../icon.png") && !LGIconURLUnderSupport(hostSupport,NSNull.null), @"侧边栏只使用宿主图标目录内的 PNG");
         check(LGValidCustomName(@"工作副本") && !LGValidCustomName(@"") && !LGValidCustomName(NSNull.null), @"有效自定义名优先，空值或损坏时回退");
@@ -458,6 +489,15 @@ int main(int argc, const char **argv) {
         check([LGFolderTiles(groups,apps)[g1].members isEqual:@[one,two]], @"文件夹成员沿用保存顺序");
         check(!LGFolderTiles(groups,@[ten])[g1] && [LGFolderTiles(groups,@[two])[g1].members isEqual:@[two]], @"不可见成员不进入缩略图和计数，空文件夹不显示");
         check([LGValidFolders(@[@42,groups[0],groups[0],@{@"id":g2,@"name":@"重复",@"apps":@[k1,g1]}]) isEqual:@[groups[0]]], @"过滤损坏的文件夹、重复归属和嵌套引用");
+        {
+            NSArray *anchor = @[@{@"id":LGHomeSpace,@"apps":@[k1,k2,k10,g2]},
+                                @{@"id":@"right",@"apps":@[g1]}];
+            NSArray *hiddenGroups = LGDisplayFolders(groups,@[k1,k2]);
+            NSArray *locked = LGGridPages(anchor,hiddenGroups,nil);
+            check(!LGFolderTiles(hiddenGroups,@[ten])[g1] && LGSpaceContainingApp(locked,g1)==1,
+                  @"全部成员隐藏时文件夹不显示，保留跨页位置");
+            check([LGGridPages(locked,groups,nil) isEqual:anchor], @"取消隐藏后文件夹返回原页原位置");
+        }
         NSArray *projected = LGDisplayFolders(groups,@[k2]);
         NSDictionary<NSString *, LGEntry *> *unlocked = LGFolderTiles(projected,apps);
         check([unlocked[LGHiddenGroup].members isEqual:@[two]] && [unlocked[g1].members isEqual:@[one]], @"解锁后隐藏应用从原分组独立出来");
@@ -465,6 +505,25 @@ int main(int argc, const char **argv) {
         check([LGFolderTiles(LGDisplayFolders(groups,@[]),apps)[g1].members isEqual:@[one,two]], @"取消隐藏后恢复原有文件夹");
         check([LGGridPages(nil,projected,apps)[0][@"apps"] isEqual:@[LGHiddenGroup,g2,g1]], @"跟随 LC 时隐藏分组只出现一次");
         check(!LGValidFolders(@[projected.lastObject]).count, @"系统隐藏分组不能被存为自定义文件夹");
+        {
+            NSMutableArray *items = [NSMutableArray new];
+            for (NSString *folder in @[@"A.app",@"B.app",@"C.app",@"D.app",@"E.app"]) {
+                LCPlusAppInfo *item = [LCPlusAppInfo new];
+                item.folderName = folder;
+                item.dataUUID = folder.stringByDeletingPathExtension;
+                [items addObject:item];
+            }
+            NSOrderedSet *pins = [NSOrderedSet orderedSetWithArray:@[@"D.app",@"missing",@"B.app",@"D.app",@"A.app"]];
+            NSArray *groups = LCSidebarGroups(items,pins,YES,@"B",[NSSet setWithArray:@[@"B",@"C"]]);
+            check([groups isEqual:@[@[items[1]],@[items[2]],@[items[3],items[0]],@[items[4]]]],
+                  @"侧边栏按容器区分前后台，运行优先，去重并保留置顶顺序");
+            [items[4] setSingleGuestActive:YES];
+            check([LCSidebarGroups(items,pins,NO,@"A",[NSSet setWithObject:@"C"])
+                   isEqual:@[@[items[4]],@[],@[items[3],items[1],items[0]],@[items[2]]]],
+                  @"单任务仅标记当前副本");
+            check([LCSidebarGroups(items,[NSOrderedSet orderedSet],YES,nil,nil).lastObject isEqual:items],
+                  @"无运行和置顶时保持名称顺序");
+        }
         LCPlusAppInfo *regular = [LCPlusAppInfo new], *privateApp = [LCPlusAppInfo new], *extra = [LCPlusAppInfo new];
         regular.gridKey = k1; privateApp.gridKey = k2; privateApp.lcHidden = YES; extra.gridKey = @"local:extra:Extra.app";
         NSArray *sections = LCBlockingSections(@[regular,privateApp,extra], projected);
@@ -491,6 +550,14 @@ int main(int argc, const char **argv) {
         check([LGGridPages(withFolders,@[],nil) isEqual:manual], @"恢复手动顺序并解散文件夹后保留原始分页");
         NSArray *movedGroup = LGTransferSpaceApp(withFolders,g2,@"home",1,@"new");
         check([LGGridPages(movedGroup,groups,nil) isEqual:movedGroup] && LGSpaceContainingApp(movedGroup,g2)==1, @"文件夹跨页移动位置可恢复");
+        check(LGGridPages(movedGroup,groups,nil)==movedGroup, @"位置不变时复用已规范化的跨页布局");
+        NSArray *emptyHome = @[@{@"id":LGHomeSpace,@"apps":@[]}];
+        check([LGGridPages(@[@{@"id":LGHomeSpace,@"apps":@[g1]},@{@"id":@"right",@"apps":@[g2]}],@[],nil)
+               isEqual:emptyHome], @"解散最后的文件夹后删除空页并保留主页");
+        check([LGGridPages(movedGroup,groups,apps) isEqual:native], @"原生排序独立于自订跨页位置");
+        check([LGNormalizeSpaces(@[@{@"id":@"a",@"apps":@[@"1"]},@{@"id":@"b",@"apps":@[@"2"]},
+            @{@"id":@"c",@"apps":@[@"3"]},emptyHome[0]],@[@"4"])[2][@"apps"] isEqual:@[@"1",@"4"]],
+            @"超出左侧两页的应用和新增应用依次回到主页");
         groups = LGAssignFolder(groups,k1,nil,nil);
         check(groups.count==1 && !LGFolderTiles(groups,apps)[g1], @"移出最后成员后移除文件夹");
         check(LGDragEdge(4,10,320,400)==-1 && LGDragEdge(310,10,320,400)==1 && LGDragEdge(160,10,320,400)==0, @"拖动边缘翻页与中间区域分离");
@@ -701,6 +768,12 @@ int main(int argc, const char **argv) {
             if (![fm createDirectoryAtURL:file.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil] ||
                 ![sample writeToURL:file atomically:YES]) return 2;
         }
+        check([LGGridPreferenceKeys() containsObject:LGFolders] && [LGGridPreferenceKeys() containsObject:LGSpaces] &&
+              ![LGGridPreferenceKeys() containsObject:LGTitleFont] && ![LGGridPreferenceKeys() containsObject:LGTitleX] &&
+              ![LGGridPreferenceKeys() containsObject:LGManualPinned] && ![LGGridPreferenceKeys() containsObject:LGNative],
+              @"备份保留分页和文件夹，排除测量缓存和旧排序开关");
+        check([LGReferencedIcons(@{@"a":@{@"icon":@"one.png"}, @"b":@{@"icon":@"one.png"}, @"c":@42,
+              @"d":@{@"name":@"test"}}) isEqual:[NSSet setWithObject:@"one.png"]], @"图标引用去重，跳过无图标和损坏条目");
         LGResetGridDefaults((id)store, NO);
         check(LGClearGridFiles(root,root,NO) && ![fm fileExistsAtPath:rendered.path] &&
             [fm fileExistsAtPath:custom.path] && [fm fileExistsAtPath:wall.path], @"清缓存保留自定义图标和背景");

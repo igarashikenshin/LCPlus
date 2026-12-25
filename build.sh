@@ -123,9 +123,10 @@ Depends: mobilesubstrate (>= 0.9.5000)
 EOF
 )
 
+PACKAGE_TEMP="$(mktemp -d)"
+trap 'rm -rf "$PACKAGE_TEMP"' EXIT
 if command -v dpkg-deb >/dev/null 2>&1; then
-    DEB_DIR="$(mktemp -d)"
-    trap 'rm -rf "$DEB_DIR"' EXIT
+    DEB_DIR="$PACKAGE_TEMP/deb"
     mkdir -p "$DEB_DIR/DEBIAN" "$DEB_DIR/Library/MobileSubstrate/DynamicLibraries"
     printf '%s\n' "$CONTROL" > "$DEB_DIR/DEBIAN/control"
     cp -f "${DYLIB_OUT}" "${DEB_DIR}/Library/MobileSubstrate/DynamicLibraries/"
@@ -172,11 +173,9 @@ echo "🎉 .deb 插件包已生成: ${DEB_FILE} ($((DEB_SIZE / 1024)) KB)"
 ZIP_FILE="${SCRIPT_DIR}/${OUTPUT_NAME}.zip"
 echo "📦 正在打包为 .zip 插件压缩包..."
 # Always replace the archive. zip -FS may reuse same-size entries within a timestamp tick.
-ZIP_TEMP="$(mktemp -d)"
-trap 'rm -rf "$ZIP_TEMP"' EXIT
-(cd "${SCRIPT_DIR}" && zip -q -9 "$ZIP_TEMP/package.zip" "${OUTPUT_NAME}.dylib" "${OUTPUT_NAME}.plist")
-unzip -p "$ZIP_TEMP/package.zip" "${OUTPUT_NAME}.dylib" | cmp - "$DYLIB_OUT"
-mv -f "$ZIP_TEMP/package.zip" "$ZIP_FILE"
+(cd "${SCRIPT_DIR}" && zip -q -9 "$PACKAGE_TEMP/package.zip" "${OUTPUT_NAME}.dylib" "${OUTPUT_NAME}.plist")
+unzip -p "$PACKAGE_TEMP/package.zip" "${OUTPUT_NAME}.dylib" | cmp - "$DYLIB_OUT"
+mv -f "$PACKAGE_TEMP/package.zip" "$ZIP_FILE"
 ZIP_SIZE=$(stat -f%z "${ZIP_FILE}" 2>/dev/null || echo "0")
 echo "🎉 .zip 插件包已生成: ${ZIP_FILE} ($((ZIP_SIZE / 1024)) KB)"
 
