@@ -29,6 +29,10 @@
 #import <signal.h>
 #import <unistd.h>
 
+@interface UIDocumentPickerViewController (LCCompatibility)
+- (instancetype)initForOpeningDocumentTypes:(NSArray<NSString *> *)types;
+@end
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
 
@@ -2807,6 +2811,7 @@ static NSDictionary *LGHostCustomizations(void);
 static NSString *LGAppKey(BOOL shared, NSString *bundleId, NSString *folder);
 static NSURL *LGIconURLUnderSupport(NSURL *support, id filename);
 static BOOL LGValidCustomName(id name);
+static NSURL *LGCustomIconURL(id filename);
 
 static BOOL LCBeadPinnedRight(void) {
     id value = LCLoadSharedConfig()[@"beadPinnedRight"];
@@ -2816,7 +2821,7 @@ static BOOL LCBeadPinnedRight(void) {
 }
 
 
-@interface LCPlusSettingsViewController : UITableViewController
+@interface LCPlusSettingsViewController : UITableViewController <UIDocumentPickerDelegate>
 @end
 
 static void LCReleaseModalHostWindowIfUnused(void);
@@ -2876,7 +2881,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 3) return 1;
+    if (section == 3) return 3;
     if (section == 1 && !LGPreferencesUIAvailable()) return 1;
     return 2;
 }
@@ -2892,6 +2897,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
     if (section == 1) return @"屏蔽仅影响侧边栏，运行中的应用仍可切换。";
     if (section == 2) return @"单开时可在侧边栏为各应用单独设置旋转。隐藏标题栏仅对多任务虚拟窗口生效。";
     if (section == 4) return nil;
+    if (section == 3) return @"备份包含网格布局、文件夹、屏蔽名单、自定义名称和图标。";
     return LGPreferencesUIAvailable() ? @"可单独清理缓存。重置设置会保留应用、应用数据和应用源。"
                                       : @"仅清理侧边栏。要重置网格，请从 LC 主页打开设置。";
 }
@@ -2983,10 +2989,12 @@ static void LCReleaseModalHostWindowIfUnused(void);
         cell.accessibilityHint = @"打开 igarashikenshin 的 LCPlus 仓库";
     } else if (indexPath.section == 3) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.textLabel.text = @"清除设置与缓存";
-        cell.imageView.image = [UIImage systemImageNamed:@"trash"];
+        NSArray *titles = @[@"备份 LCPlus 设置", @"恢复 LCPlus 设置", @"清除设置与缓存"];
+        NSArray *icons = @[@"square.and.arrow.up", @"arrow.down.doc", @"trash"];
+        cell.textLabel.text = titles[indexPath.row];
+        cell.imageView.image = [UIImage systemImageNamed:icons[indexPath.row]];
         cell.accessibilityTraits |= UIAccessibilityTraitButton;
-        cell.accessibilityIdentifier = @"LCPlusClearStorage";
+        if (indexPath.row == 2) cell.accessibilityIdentifier = @"LCPlusClearStorage";
     } else {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"网格设置";
@@ -3026,7 +3034,9 @@ static void LCReleaseModalHostWindowIfUnused(void);
             [self presentViewController:alert animated:YES completion:nil];
         }];
     } else if (indexPath.section == 3) {
-        [self presentCleanupChoices];
+        if (indexPath.row == 0) [self exportBackup];
+        else if (indexPath.row == 1) [self importBackup];
+        else [self presentCleanupChoices];
     } else if (indexPath.section == 1) {
         UIViewController *vc = indexPath.row == 0
             ? [[LCPlusBlockedAppsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]
@@ -3049,6 +3059,87 @@ static void LCReleaseModalHostWindowIfUnused(void);
     }
 }
 
+- (void)showAlertTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
+    return @[@"LCGridLayout.titleX", @"LCGridLayout.titleFont", @"LCGridLayout.columns",
+             @"LCGridLayout.showNames", @"LCGridLayout.allowNativeList", @"LCGridLayout.compactTop",
+             @"LCGridLayout.order", @"LCGridLayout.spaces", @"LCGridLayout.iconScale",
+             @"LCGridLayout.appearance", @"LCGridLayout.customizations", @"LCGridLayout.allowNativeList",
+             @"LCGridLayout.followSort", @"LCGridLayout.manualPinned", @"LCGridLayout.manualOrigin",
+             @"LCGridLayout.lastAutomatic", @"LCGridLayout.folders"];
+}
+- (NSDictionary *)backupPayload {
+    NSMutableDictionary *defaults = [NSMutableDictionary new];
+    for (NSString *key in LCBackupDefaultsKeys()) {
+        id value = [NSUserDefaults.standardUserDefaults objectForKey:key];
+        if (value) defaults[key] = value;
+    }
+    NSMutableDictionary *files = [NSMutableDictionary new];
+    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *icons = [support URLByAppendingPathComponent:@"LCGridLayout/Icons" isDirectory:YES];
+    for (NSURL *url in [NSFileManager.defaultManager contentsOfDirectoryAtURL:icons includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] ?: @[]) {
+        if ([url.pathExtension.lowercaseString isEqual:@"png"]) {
+            NSData *data = [NSData dataWithContentsOfURL:url];
+            if (data) files[url.lastPathComponent] = data;
+        }
+    }
+    NSURL *background = [support URLByAppendingPathComponent:@"LCGridLayout/background.jpg"];
+    NSData *backgroundData = [NSData dataWithContentsOfURL:background];
+    if (backgroundData) files[@"__background.jpg"] = backgroundData;
+    NSMutableDictionary *payload = [@{@"format":@"LCPlusBackup", @"version":@LCPLUS_VERSION,
+                                      @"defaults":defaults, @"icons":files} mutableCopy];
+    NSDictionary *shared = LCLoadSharedConfig();
+    if (shared) payload[@"shared"] = shared;
+    return payload;
+}
+- (void)exportBackup {
+    NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"LCPlus-Backup.plist"]];
+    if (![[self backupPayload] writeToURL:file atomically:YES]) {
+        [self showAlertTitle:@"备份失败" message:@"无法写入备份文件。"]; return;
+    }
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[file]];
+    picker.delegate = (id<UIDocumentPickerDelegate>)self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)importBackup {
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningDocumentTypes:@[@"public.data"]];
+    picker.allowsMultipleSelection = NO;
+    picker.delegate = (id<UIDocumentPickerDelegate>)self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url || ![url startAccessingSecurityScopedResource]) return;
+    NSDictionary *payload = [NSDictionary dictionaryWithContentsOfURL:url];
+    [url stopAccessingSecurityScopedResource];
+    if (![payload[@"format"] isEqual:@"LCPlusBackup"] || ![payload[@"defaults"] isKindOfClass:NSDictionary.class]) {
+        [self showAlertTitle:@"恢复失败" message:@"这不是有效的 LCPlus 设置备份。"]; return;
+    }
+    for (NSString *key in LCBackupDefaultsKeys()) {
+        id value = payload[@"defaults"][key];
+        if (value) [NSUserDefaults.standardUserDefaults setObject:value forKey:key];
+    }
+    NSDictionary *shared = payload[@"shared"];
+    if ([shared isKindOfClass:NSDictionary.class]) LCSaveSharedConfigDict(shared);
+    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *icons = [support URLByAppendingPathComponent:@"LCGridLayout/Icons" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:icons withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *name in payload[@"icons"]) {
+        NSData *data = payload[@"icons"][name];
+        if (![data isKindOfClass:NSData.class]) continue;
+        if ([name isEqual:@"__background.jpg"]) {
+            [data writeToURL:[support URLByAppendingPathComponent:@"LCGridLayout/background.jpg"] options:NSDataWritingAtomic error:nil];
+        } else if (LGCustomIconURL(name)) {
+            [data writeToURL:[icons URLByAppendingPathComponent:name] options:NSDataWritingAtomic error:nil];
+        }
+    }
+    [s_tweakIconCache removeAllObjects];
+    [self showAlertTitle:@"恢复完成" message:@"LCPlus 设置已恢复，网格将在下次打开时应用。"];
+}
 - (void)presentCleanupChoices {
     BOOL grid = LGPreferencesUIAvailable();
     NSString *message = grid
@@ -6401,9 +6492,16 @@ static NSDictionary<NSString *, LGEntry *> *LGFolderTiles(NSArray *folders, NSAr
         members[group[@"id"]] = [NSMutableArray new];
         for (NSString *key in group[@"apps"]) owner[key] = group[@"id"];
     }
-    for (LGEntry *app in visible) {
-        NSString *ident = owner[LGCustomizationKey(app)];
-        if (ident) [members[ident] addObject:app];
+    // Follow the saved membership order. Iterating visible grid order here
+    // caused newly moved apps to land at the end of the first nine-cell page.
+    NSMutableDictionary<NSString *, LGEntry *> *byKey = [NSMutableDictionary new];
+    for (LGEntry *app in visible) byKey[LGCustomizationKey(app)] = app;
+    for (NSDictionary *group in folders) {
+        NSMutableArray *ordered = members[group[@"id"]];
+        for (NSString *key in group[@"apps"]) {
+            LGEntry *app = byKey[key];
+            if (app) [ordered addObject:app];
+        }
     }
     for (NSDictionary *group in folders) {
         NSString *ident = group[@"id"];
@@ -9653,6 +9751,13 @@ static void LGObserveImport(NSProgress *progress);
         cell.miniKeys = nil;
         [cell lgShowPlaceholder];
         cell.representedEntryKey = identity;
+        NSString *warmKey = [self iconKeyForEntry:entry];
+        UIImage *warm = self.transitionIcons[warmKey] ?: [LGRenderedIconCache.shared.memory objectForKey:warmKey];
+        if (warm) {
+            cell.icon.backgroundColor = UIColor.clearColor;
+            cell.icon.image = warm;
+            cell.displayedIconKey = warmKey;
+        }
     }
     if (entry.groupID) {
         cell.requestedIconKey = nil;

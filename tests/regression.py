@@ -455,14 +455,14 @@ int main(int argc, const char **argv) {
         NSArray *groups = LGAssignFolder(@[], k1, g1, @"工作");
         groups = LGAssignFolder(groups,k2,g1,nil);
         groups = LGAssignFolder(groups,k10,g2,@"生活");
-        check([LGFolderTiles(groups,apps)[g1].members isEqual:@[two,one]], @"文件夹成员沿用当前排序");
+        check([LGFolderTiles(groups,apps)[g1].members isEqual:@[one,two]], @"文件夹成员沿用保存顺序");
         check(!LGFolderTiles(groups,@[ten])[g1] && [LGFolderTiles(groups,@[two])[g1].members isEqual:@[two]], @"不可见成员不进入缩略图和计数，空文件夹不显示");
         check([LGValidFolders(@[@42,groups[0],groups[0],@{@"id":g2,@"name":@"重复",@"apps":@[k1,g1]}]) isEqual:@[groups[0]]], @"过滤损坏的文件夹、重复归属和嵌套引用");
         NSArray *projected = LGDisplayFolders(groups,@[k2]);
         NSDictionary<NSString *, LGEntry *> *unlocked = LGFolderTiles(projected,apps);
         check([unlocked[LGHiddenGroup].members isEqual:@[two]] && [unlocked[g1].members isEqual:@[one]], @"解锁后隐藏应用从原分组独立出来");
         check(!LGFolderTiles(projected,@[one,ten])[LGHiddenGroup], @"锁定状态下不显示隐藏文件夹");
-        check([LGFolderTiles(LGDisplayFolders(groups,@[]),apps)[g1].members isEqual:@[two,one]], @"取消隐藏后恢复原有文件夹");
+        check([LGFolderTiles(LGDisplayFolders(groups,@[]),apps)[g1].members isEqual:@[one,two]], @"取消隐藏后恢复原有文件夹");
         check([LGGridPages(nil,projected,apps)[0][@"apps"] isEqual:@[LGHiddenGroup,g2,g1]], @"跟随 LC 时隐藏分组只出现一次");
         check(!LGValidFolders(@[projected.lastObject]).count, @"系统隐藏分组不能被存为自定义文件夹");
         LCPlusAppInfo *regular = [LCPlusAppInfo new], *privateApp = [LCPlusAppInfo new], *extra = [LCPlusAppInfo new];
@@ -482,7 +482,7 @@ int main(int argc, const char **argv) {
         check(LGIconRequestMatches(@"a-v1",@"a-v1") && !LGIconRequestMatches(@"a-v1",@"a-v2") &&
             !LGIconRequestMatches(nil,nil), @"只复用精确匹配版本的可见图标");
         groups = LGAssignFolder(groups,k2,g2,nil);
-        check([LGFolderTiles(groups,apps)[g1].members isEqual:@[one]] && [LGFolderTiles(groups,apps)[g2].members isEqual:@[two,ten]], @"更换文件夹后仅保留一份归属");
+        check([LGFolderTiles(groups,apps)[g1].members isEqual:@[one]] && [LGFolderTiles(groups,apps)[g2].members isEqual:@[ten,two]], @"更换文件夹后仅保留一份归属");
         check([LGAssignFolder(groups,k1,@"folder:gone",nil) isEqual:groups], @"失效的移动目标不会导致应用丢失归属");
         NSArray *manual = @[@{@"id":@"home",@"apps":@[k1,k2]},@{@"id":@"side",@"apps":@[k10]}];
         NSArray *withFolders = LGGridPages(manual,groups,nil);
