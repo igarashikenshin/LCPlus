@@ -6013,6 +6013,13 @@ static CGRect LGFolderMiniFrame(CGFloat size, NSUInteger i) {
     return CGRectMake(inset + (unit + gap) * (i % 3), inset + (unit + gap) * (i / 3), unit, unit);
 }
 
+// Project the home tile's exact miniatures into the expanded card's coordinates.
+static CGRect LGFolderLandingFrame(CGSize card, CGSize tile, NSUInteger index) {
+    CGRect mini = LGFolderMiniFrame(tile.width, index);
+    return CGRectApplyAffineTransform(mini, CGAffineTransformMakeScale(card.width / tile.width,
+                                                                       card.height / tile.height));
+}
+
 static CGRect LGFolderTitleFrame(CGRect card, CGFloat height) {
     return CGRectMake(card.origin.x, card.origin.y - height - 12, card.size.width, height);
 }
@@ -7965,6 +7972,7 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     [self.layer removeAnimationForKey:@"lg.reorder"];
     [self.icon.layer removeAllAnimations];
     self.icon.transform = CGAffineTransformIdentity;
+    self.icon.hidden = NO;
     self.miniKeys = nil;
     for (UIImageView *view in self.miniViews) [view removeFromSuperview];
     self.miniViews = nil;
@@ -9660,7 +9668,11 @@ static void LGObserveImport(NSProgress *progress);
     [self.layoutButton setTitle:@"完成" forState:UIControlStateNormal];
     [self.view setNeedsLayout];
     [self rebuildSpaces:results];
-    if (self.footer.hidden) return;
+    if (folder) {
+        // Keep the triple-tap target in the hidden folder without showing a count.
+        [self.footer setTitle:nil forState:UIControlStateNormal];
+        return;
+    }
     NSString *fmt = [LGGet(NSUserDefaults.class, @"lcMainBundle") localizedStringForKey:@"lc.appList.appCounter" value:@"共 %lld 个 App" table:nil];
     if (![fmt isKindOfClass:NSString.class] || fmt.length == 0) fmt = @"共 %lld 个 App";
     NSString *counter = [NSString localizedStringWithFormat:fmt, (long long)results.count];
@@ -11152,6 +11164,10 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     }
     self.folderHomeImages = nil;
     [card.layer removeAllAnimations];
+    [self.spacesPager.layer removeAnimationForKey:@"opacity"];
+    self.spacesPager.alpha = 1;
+    for (UICollectionView *page in self.spaceCollections.allValues)
+        for (LGCell *cell in page.visibleCells) cell.icon.hidden = NO;
     BOOL placing = self.layingOutSpaces;
     self.layingOutSpaces = YES;
     [self.panel insertSubview:self.spacesPager belowSubview:self.spaceControl];
@@ -11183,6 +11199,48 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     }];
 }
 
+// Animate copies inside the card so UIKit can recycle the pager without
+// inheriting any transforms. The final frame matches the home tile exactly.
+- (void)prepareFolderLanding:(UIView *)card duration:(NSTimeInterval)duration {
+    CGSize tile = self.folderIconRect.size;
+    LGEntry *folder = self.folderTiles[self.openFolderID];
+    UICollectionView *first = self.spaceCollections[self.displaySpaceIDs.firstObject];
+    BOOL atStart = first && fabs(self.spacesPager.contentOffset.x - first.frame.origin.x) < 0.5;
+    UIView *landing = [[UIView alloc] initWithFrame:card.bounds];
+    landing.userInteractionEnabled = NO;
+    [card addSubview:landing];
+    for (NSUInteger i = 0; i < MIN(9, folder.members.count); i++) {
+        LGCell *cell = atStart ? (LGCell *)[first cellForItemAtIndexPath:
+            [NSIndexPath indexPathForItem:i inSection:0]] : nil;
+        UIImage *image = cell.icon.image;
+        if (!image) {
+            NSString *key = [self iconKeyForEntry:folder.members[i]];
+            if (key) image = self.folderHomeImages[key] ?: [LGRenderedIconCache.shared.memory objectForKey:key];
+        }
+        CGRect end = LGFolderLandingFrame(card.bounds.size, tile, i);
+        UIImageView *mini = [[UIImageView alloc] initWithImage:image];
+        mini.contentMode = UIViewContentModeScaleAspectFit;
+        mini.clipsToBounds = YES;
+        mini.layer.cornerCurve = kCACornerCurveContinuous;
+        mini.backgroundColor = UIColor.tertiarySystemFillColor;
+        BOOL match = cell.icon.image && !CGRectIsEmpty(cell.icon.bounds);
+        mini.frame = match ? [cell.icon convertRect:cell.icon.bounds toView:card] : end;
+        mini.layer.cornerRadius = mini.bounds.size.width * 0.224;
+        mini.alpha = match ? 1 : 0;
+        if (match) cell.icon.hidden = YES;
+        [landing addSubview:mini];
+        [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+            mini.frame = end;
+            mini.layer.cornerRadius = end.size.width * 0.224;
+            mini.alpha = 1;
+        } completion:nil];
+    }
+    [UIView animateWithDuration:duration * 0.65 animations:^{
+        self.spacesPager.alpha = 0;
+        self.folderDots.alpha = 0;
+    }];
+}
+
 - (void)switchFolder:(NSString *)ident {
     BOOL opening = ident != nil;
     if (opening) {
@@ -11209,6 +11267,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     } else {
         card.userInteractionEnabled = NO;
         self.folderBackdrop.userInteractionEnabled = NO;
+        if (!fade) [self prepareFolderLanding:card duration:duration];
     }
     UILabel *title = self.folderTitle;
     CGAffineTransform titleStart = fade ? CGAffineTransformIdentity : CGAffineTransformMake(0.90, 0, 0, 0.90, small.tx * 0.12, 18);
@@ -11229,13 +11288,16 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
                 (center.y - CGRectGetMidY(self.folderIconRect)) * 0.10) : CGAffineTransformIdentity;
     } completion:nil];
     options |= opening ? UIViewAnimationOptionCurveEaseOut : UIViewAnimationOptionCurveEaseInOut;
-    // Critically damped expansion keeps the card and icons within their final size.
-    [UIView animateWithDuration:duration delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
-                       options:options animations:^{
+    void (^motion)(void) = ^{
         self.switchButton.alpha = self.updateButton.alpha = opening ? 0 : 1;
         card.transform = opening ? CGAffineTransformIdentity : small;
-    } completion:^(BOOL finished) {
-        if (opening || self.folderCard != card) return;
+        if (!opening && !fade) card.layer.cornerRadius = card.bounds.size.width * 0.2237;
+    };
+    if (opening) {
+        [UIView animateWithDuration:duration delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
+                            options:options animations:motion completion:nil];
+    } else [UIView animateWithDuration:duration delay:0 options:options animations:motion completion:^(BOOL finished) {
+        if (self.folderCard != card) return;
         self.openFolderID = nil;
         self.search.text = @"";
         [self layoutFolderTransition];

@@ -283,6 +283,18 @@ int main(int argc, const char **argv) {
         CGRect wideTitle = LGFolderTitleFrame(wideCard,48);
         check(CGRectGetMidX(wideTitle)==CGRectGetMidX(wideCard) && wideTitle.size.width==wideCard.size.width,
               @"横屏标题使用卡片全宽并居中");
+        for (NSNumber *side in @[@48,@64,@80,@95]) {
+            CGFloat size = side.doubleValue;
+            BOOL aligned = YES;
+            for (NSUInteger slot = 0; slot < 9; slot++) {
+                CGRect target = LGFolderMiniFrame(size,slot);
+                CGRect projected = LGFolderLandingFrame(CGSizeMake(345,361),CGSizeMake(size,size),slot);
+                CGRect actual = CGRectApplyAffineTransform(projected,CGAffineTransformMakeScale(size/345,size/361));
+                aligned &= fabs(actual.origin.x-target.origin.x)<0.001 && fabs(actual.origin.y-target.origin.y)<0.001 &&
+                           fabs(actual.size.width-target.size.width)<0.001 && fabs(actual.size.height-target.size.height)<0.001;
+            }
+            check(aligned,@"文件夹收起末帧与主页九宫格尺寸位置一致");
+        }
         CGRect firstMini = LGFolderMiniFrame(64,0), lastMini = LGFolderMiniFrame(64,8);
         check(CGRectGetMidX(LGFolderMiniFrame(64,4))==32 && CGRectGetMidY(LGFolderMiniFrame(64,4))==32 &&
               firstMini.origin.x==64-CGRectGetMaxX(lastMini) && firstMini.origin.y==64-CGRectGetMaxY(lastMini),
