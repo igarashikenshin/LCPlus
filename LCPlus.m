@@ -9166,6 +9166,11 @@ static void LGObserveImport(NSProgress *progress);
         self.folders = LGValidFolders([NSUserDefaults.standardUserDefaults arrayForKey:LGFolders]);
         [self loadSpaceOrder:@[]];
         [self filter];
+    } else if ([kind isEqualToString:@"restore"]) {
+        // Restore replaces several related stores at once. Rebuild the in-memory
+        // folder tiles and spaces from the restored values before showing success.
+        [self finishSpaceDragCancelled:YES];
+        [self refresh];
     } else if ([kind isEqualToString:@"sort"]) {
         [self applySortSelection:LGSortPreferences()];
     } else if ([kind isEqualToString:@"appearance"]) {
