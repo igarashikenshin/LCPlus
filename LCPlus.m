@@ -590,10 +590,12 @@ static NSString *LCSharedSidebarStyle(void) {
     return @"floatingBead";
 }
 
+static const CGFloat LCMinimumBeadOpacity = 0.20;
+
 static CGFloat LCSharedCollapsedOpacity(void) {
     NSNumber *n = LCLoadSharedConfig()[@"collapsedOpacity"];
     if ([n isKindOfClass:[NSNumber class]]) {
-        return (CGFloat)fmin(fmax(n.doubleValue, 0.4), 1.0);
+        return (CGFloat)fmin(fmax(n.doubleValue, LCMinimumBeadOpacity), 1.0);
     }
     return 0.80;
 }
@@ -2906,7 +2908,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
             [hStack addArrangedSubview:valLbl];
 
             UISlider *slider = [[UISlider alloc] init];
-            slider.minimumValue = 0.40f;
+            slider.minimumValue = LCMinimumBeadOpacity;
             slider.maximumValue = 1.00f;
             slider.value = (float)_collapsedOpacity;
             slider.continuous = YES;
@@ -5963,6 +5965,22 @@ static UIProgressView *LGProgressViewInView(UIView *root) {
         [stack addObjectsFromArray:view.subviews];
     }
     return nil;
+}
+
+// Keep one surface throughout the zoom. Only the home backdrop blurs.
+static UIColor *LGFolderSurface(void) {
+    static UIColor *surface;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        surface = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+            BOOL dark = traits.userInterfaceStyle == UIUserInterfaceStyleDark;
+            BOOL solid = UIAccessibilityIsReduceTransparencyEnabled() ||
+                         traits.accessibilityContrast == UIAccessibilityContrastHigh;
+            return dark ? [UIColor colorWithRed:0.23 green:0.24 blue:0.27 alpha:solid ? 1 : 0.76]
+                        : [UIColor colorWithRed:0.81 green:0.83 blue:0.86 alpha:solid ? 1 : 0.72];
+        }];
+    });
+    return surface;
 }
 
 static CGFloat LGClampedIconScale(CGFloat scale) {
@@ -9735,7 +9753,7 @@ static void LGObserveImport(NSProgress *progress);
     }
     if (entry.groupID) {
         cell.requestedIconKey = nil;
-        cell.icon.backgroundColor = [UIColor.secondarySystemFillColor colorWithAlphaComponent:0.5];
+        cell.icon.backgroundColor = LGFolderSurface();
         cell.icon.image = nil;
         NSMutableDictionary *previous = [NSMutableDictionary new];
         [cell keepImagesIn:previous];
@@ -11102,24 +11120,11 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     self.folderTitle = title;
 
     UIView *card = [[UIView alloc] initWithFrame:self.homePagerRect];
-    card.backgroundColor = UIColor.clearColor;
-    card.layer.borderWidth = 1.0 / MAX(1, self.traitCollection.displayScale);
-    card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.36].CGColor;
+    card.backgroundColor = LGFolderSurface();
     card.clipsToBounds = YES;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     card.layer.cornerRadius = 36;
     [self.panel insertSubview:card belowSubview:self.spacesPager];
-    if (UIAccessibilityIsReduceTransparencyEnabled() ||
-        self.traitCollection.accessibilityContrast == UIAccessibilityContrastHigh) {
-        card.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    } else {
-        UIVisualEffectView *material = [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
-        material.frame = card.bounds;
-        material.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        material.userInteractionEnabled = NO;
-        [card addSubview:material];
-    }
     BOOL placing = self.layingOutSpaces;
     self.layingOutSpaces = YES;
     [card addSubview:self.spacesPager];
@@ -11215,7 +11220,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     BOOL blur = opening && !UIAccessibilityIsReduceTransparencyEnabled();
     [UIView animateWithDuration:duration delay:0 options:options | UIViewAnimationOptionCurveEaseInOut animations:^{
         self.folderBlur.effect = blur ? [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial] : nil;
-        self.folderShade.alpha = opening ? (blur ? 0.24 : 0.42) : 0;
+        self.folderShade.alpha = opening ? (blur ? 0.20 : 0.42) : 0;
         // Zoom the home screen around the tapped tile, keeping its center fixed.
         CGPoint center = self.folderHomeSnapshot.center;
         self.folderHomeSnapshot.transform = opening && !fade ?
