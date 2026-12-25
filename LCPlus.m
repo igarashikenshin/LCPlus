@@ -29,8 +29,8 @@
 #import <signal.h>
 #import <unistd.h>
 
-@interface UIDocumentPickerViewController (LCCompatibility)
-- (instancetype)initForOpeningDocumentTypes:(NSArray<NSString *> *)types;
+@interface UIDocumentPickerViewController (LCModernCompatibility)
+- (instancetype)initForOpeningContentTypes:(NSArray *)types;
 @end
 
 #pragma clang diagnostic push
@@ -3106,7 +3106,17 @@ static NSArray<NSString *> *LCBackupDefaultsKeys(void) {
     [self presentViewController:picker animated:YES completion:nil];
 }
 - (void)importBackup {
-    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningDocumentTypes:@[@"public.data"]];
+    // iOS 18+ removed initForOpeningDocumentTypes:. Build the modern UTType
+    // object dynamically so the tweak remains link-safe across SDK versions.
+    Class typeClass = NSClassFromString(@"UTType");
+    SEL typeSelector = NSSelectorFromString(@"typeWithIdentifier:");
+    id dataType = typeClass && [typeClass respondsToSelector:typeSelector]
+        ? ((id (*)(id, SEL, id))objc_msgSend)(typeClass, typeSelector, @"public.data") : nil;
+    if (!dataType) {
+        [self showAlertTitle:@"无法恢复" message:@"当前系统不支持选择备份文件。"];
+        return;
+    }
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[dataType]];
     picker.allowsMultipleSelection = NO;
     picker.delegate = (id<UIDocumentPickerDelegate>)self;
     [self presentViewController:picker animated:YES completion:nil];
