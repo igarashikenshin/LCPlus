@@ -261,6 +261,10 @@ int main(int argc, const char **argv) {
         check(LCDrawerFrame(CGSizeMake(568,270),20,20,140,YES).size.height==230, @"横屏列表适配短边");
         CGRect viewport = CGRectMake(390,0,390,600);
         CGRect previousPage = CGRectMake(0,0,390,600);
+        check(!LCShouldOpenDrawer(CGPointZero, NO) && !LCShouldOpenDrawer(CGPointMake(-5,1), YES), @"点击和轻微抖动不展开侧边栏");
+        check(LCShouldOpenDrawer(CGPointMake(15,2), NO) && LCShouldOpenDrawer(CGPointMake(-15,2), YES), @"左右两侧向内滑动展开");
+        check(!LCShouldOpenDrawer(CGPointMake(20,0), YES) && !LCShouldOpenDrawer(CGPointMake(-20,0), NO) &&
+              !LCShouldOpenDrawer(CGPointMake(16,30), NO), @"向外滑动和纵向滚动不展开");
         check(LGKeepPage(viewport,viewport,NO), @"当前页首次进入时加载");
         check(!LGKeepPage(previousPage,viewport,NO) && LGKeepPage(previousPage,viewport,YES),
               @"反向滑动保留上一页，首次进入不预加载");

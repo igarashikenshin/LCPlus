@@ -1033,10 +1033,14 @@ static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CG
     return CGPointMake(MIN(MAX(15, x), canvas.width - 15), MIN(MAX(21, y), canvas.height - 21));
 }
 
+static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
+    CGFloat inward = right ? -translation.x : translation.x;
+    return inward >= 15 && inward > fabs(translation.y);
+}
+
 @interface LCPlusBeadView : UIView
 
 @property (nonatomic, assign) BOOL isPinnedRight;
-@property (nonatomic, copy, nullable) void (^onTap)(void);
 @property (nonatomic, copy, nullable) void (^onSwipeToOpen)(void);
 @property (nonatomic, readonly) BOOL movingBead;
 @property (nonatomic, copy, nullable) void (^onPanEnded)(CGPoint center);
@@ -1078,9 +1082,6 @@ static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CG
     _grabberBarView = [UIView new];
     _grabberBarView.userInteractionEnabled = NO;
     [self addSubview:_grabberBarView];
-
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap)];
-    [self addGestureRecognizer:tap];
 
     // 普通轻滑仅用于向内呼出抽屉，绝不位移微珠
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
@@ -1382,10 +1383,6 @@ static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CG
     return CGRectContainsPoint(CGRectInset(self.bounds, -24.0, -16.0), point);
 }
 
-- (void)handleTap {
-    if (self.onTap) self.onTap();
-}
-
 - (void)handlePan:(UIPanGestureRecognizer *)gesture {
     UIView *superview = self.superview;
     if (!superview) return;
@@ -1398,25 +1395,20 @@ static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CG
         case UIGestureRecognizerStateChanged: {
             if (_didTriggerSwipeOpen) return;
             CGPoint translation = [gesture translationInView:superview];
-            CGPoint velocity = [gesture velocityInView:superview];
             CGFloat pull = self.isPinnedRight ? MAX(0.0, -translation.x) : MAX(0.0, translation.x);
             CGFloat dynamicDepth = MIN(10.5 + pull * 0.78, 26.0);
             [self animateBezelBulgeDepth:dynamicDepth duration:0.0];
-            BOOL swipedInward = self.isPinnedRight
-                ? (translation.x < -14.0 || velocity.x < -120.0)
-                : (translation.x > 14.0 || velocity.x > 120.0);
-            if (swipedInward) {
+            if (LCShouldOpenDrawer(translation, self.isPinnedRight)) {
                 _didTriggerSwipeOpen = YES;
                 [self animateBezelBulgeDepth:10.5 duration:0.32];
-                if (self.onSwipeToOpen) {
-                    self.onSwipeToOpen();
-                } else if (self.onTap) {
-                    self.onTap();
-                }
+                if (self.onSwipeToOpen) self.onSwipeToOpen();
             }
             break;
         }
         case UIGestureRecognizerStateEnded:
+            if (!_didTriggerSwipeOpen && LCShouldOpenDrawer([gesture translationInView:superview], self.isPinnedRight))
+                if (self.onSwipeToOpen) self.onSwipeToOpen();
+            __attribute__((fallthrough));
         case UIGestureRecognizerStateCancelled:
             _didTriggerSwipeOpen = NO;
             [self animateBezelBulgeDepth:10.5 duration:0.36];
@@ -2864,7 +2856,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return [_sidebarStyle isEqual:@"edgeSwipe"]
         ? @"从选定边缘向内滑动，列表会在起滑位置展开。"
-        : @"轻点或向内滑动打开列表。长按半秒拖动冰晶球，松手后自动贴边。";
+        : @"从液态边框向内滑动打开列表。长按半秒拖动冰晶球，松手后自动贴边。";
     if (section == 1) return @"屏蔽仅影响侧边栏，运行中的应用仍可切换。";
     if (section == 2) return @"单开时可在侧边栏为各应用单独设置旋转。隐藏标题栏仅对多任务虚拟窗口生效。";
     if (section == 3) return @"备份包含网格布局、文件夹、屏蔽名单、自定义名称和图标。";
@@ -3806,13 +3798,8 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     };
     [self.view addSubview:self.drawerView];
 
-    // 3. 贴边悬浮微珠（胶囊微珠形状，支持点击与向内侧滑呼出抽屉）
+    // 3. 贴边悬浮微珠（胶囊微珠形状，向内侧滑呼出抽屉）
     self.beadView = [[LCPlusBeadView alloc] initWithFrame:CGRectMake(0, 0, 10.0, 60.0)];
-    self.beadView.onTap = ^{
-        UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-        [feedback impactOccurred];
-        [weakSelf setDrawerOpen:!weakSelf.isDrawerOpen animated:YES];
-    };
     self.beadView.onSwipeToOpen = ^{
         UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
         [feedback impactOccurred];
@@ -3862,12 +3849,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     if (gesture.state == UIGestureRecognizerStateBegan || gesture.state == UIGestureRecognizerStateChanged ||
         gesture.state == UIGestureRecognizerStateEnded) {
         CGPoint trans = [gesture translationInView:self.view];
-        CGPoint vel = [gesture velocityInView:self.view];
-        BOOL swipedInward = _isBeadPinnedRight
-            ? (trans.x < -16.0 || vel.x < -140.0)
-            : (trans.x > 16.0 || vel.x > 140.0);
-        if (swipedInward) {
-            if (fabs(trans.y) > fabs(trans.x)) return;
+        if (LCShouldOpenDrawer(trans, _isBeadPinnedRight)) {
             [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
             [self setDrawerOpen:YES animated:YES];
         }
