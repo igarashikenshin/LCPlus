@@ -2,14 +2,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 网格内安装进度浮层：下载阶段可取消，交给 LiveContainer 安装后显示处理/签名进度。
-@interface LGInstallHUD : UIView
-@property(nonatomic, copy, nullable) void (^onCancel)(void);
-- (instancetype)initWithTitle:(NSString *)title status:(NSString *)status;
-- (void)setStatus:(NSString *)status progress:(float)progress;
-- (void)setIndeterminateWithStatus:(NSString *)status;
-- (void)setCancelVisible:(BOOL)visible;
-- (void)dismiss;
+/// Follows the target icon as the grid reuses cells. A negative value means waiting.
+@interface LGInstallRing : UIView
+- (void)setProgress:(float)value;
 @end
 
 /// 直接把来源 IPA 下载到本地，再交给 LiveContainer 的原生安装/替换确认流程。

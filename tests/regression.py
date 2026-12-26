@@ -132,7 +132,7 @@ static void LGInteractionFeedback(id view) {}
 + (id)monospacedDigitSystemFontOfSize:(CGFloat)size weight:(CGFloat)weight { return nil; }
 @end
 @interface Panel : NSObject
-@property(strong) Panel *installHUD;
+@property(strong) Panel *installRing;
 @property(strong) UIProgressView *nativeInstallProgressView;
 @property(strong) UIProgressView *bar;
 @property BOOL sawNativeInstallProgress;
@@ -146,13 +146,13 @@ static void LGInteractionFeedback(id view) {}
 - (UIProgressView *)lgFindNativeInstallProgressView { return self.bar; }
 - (void)lgStopNativeInstallMonitoring {}
 - (void)showInstallError:(NSString *)message { self.reportedError = YES; }
-- (void)lgEndProgressObservation { self.endedObservation = YES; self.installHUD = nil; }
-- (void)setStatus:(NSString *)status progress:(float)f {}
-- (void)lgFinishInstallWithRefresh:(BOOL)refresh removeTemp:(BOOL)remove { self.installHUD = nil; }
+- (void)lgEndProgressObservation { self.endedObservation = YES; self.installRing = nil; }
+- (void)setProgress:(float)f {}
+- (void)lgFinishInstallWithRefresh:(BOOL)refresh removeTemp:(BOOL)remove { self.installRing = nil; }
 """ + extract('- (void)lgPollNativeInstallProgress {', '- (void)lgEndProgressObservation {') + r"""
 @end
 @interface LGGridController : NSObject
-@property BOOL onAppsTab, layoutEditor, nativeMode, installHUD, importWasHidden, importEnded, needsReturnRefresh;
+@property BOOL onAppsTab, layoutEditor, nativeMode, installRing, importWasHidden, importEnded, needsReturnRefresh;
 @property(strong) UILabel *importLabel;
 @property NSUInteger subviewsAdded;
 @property float importLastValue;
@@ -215,10 +215,10 @@ int main(int argc, const char **argv) {
         check(grid.showing && grid.subviewsAdded == 1, @"LC 安装条挂载后网格不重复绘制");
         grid.bar = [UIProgressView new]; grid.bar.progress = .4; pump();
         check(grid.showing && grid.subviewsAdded == 1, @"重建导航栏时复用原百分比标签");
-        grid.installHUD = YES;
+        grid.installRing = YES;
         pump();
         check(!grid.showing, @"应用源 HUD 避免重复进度");
-        grid.installHUD = NO;
+        grid.installRing = NO;
         grid.onAppsTab = NO;
         testTime = 1; pump(); testTime = 3; pump();
         grid.onAppsTab = YES;
@@ -437,24 +437,24 @@ int main(int argc, const char **argv) {
               LGImportTransition(NO,YES,NAN,NO,NO)==LGImportIdle, @"停滞或无效进度可退出");
         for (int mode=0; mode<3; mode++) {
             testTime = 0;
-            Panel *p = [Panel new]; p.installHUD = [Panel new];
+            Panel *p = [Panel new]; p.installRing = [Panel new];
             if (mode) { p.bar = [UIProgressView new]; [p lgPollNativeInstallProgress]; }
             if (mode == 1) p.bar.hidden = YES; else p.bar = nil;
-            for (int i=0; i<600 && p.installHUD; i++) { testTime += 0.1; [p lgPollNativeInstallProgress]; }
-            check(!p.installHUD && p.endedObservation && !p.reportedError && testTime < 10, (@[@"未出现进度条时能退出",@"显示后隐藏能退出",@"显示后移除，600 次轮询内应退出"])[mode]);
+            for (int i=0; i<600 && p.installRing; i++) { testTime += 0.1; [p lgPollNativeInstallProgress]; }
+            check(!p.installRing && p.endedObservation && !p.reportedError && testTime < 10, (@[@"未出现进度条时能退出",@"显示后隐藏能退出",@"显示后移除，600 次轮询内应退出"])[mode]);
         }
         testTime = 0;
         Panel *stalled = [Panel new];
-        stalled.bar = [UIProgressView new]; stalled.installHUD = [Panel new];
+        stalled.bar = [UIProgressView new]; stalled.installRing = [Panel new];
         [stalled lgPollNativeInstallProgress];
         UIProgressView *previous = stalled.bar;
         stalled.bar = nil;
         for (int i=0; i<5; i++) [stalled lgPollNativeInstallProgress];
-        check(stalled.installHUD != nil, @"短暂丢失进度条时继续等待");
+        check(stalled.installRing != nil, @"短暂丢失进度条时继续等待");
         stalled.bar = previous;
         testTime = 121;
         [stalled lgPollNativeInstallProgress];
-        check(stalled.endedObservation && !stalled.reportedError && !stalled.installHUD, @"进度条长时间停滞");
+        check(stalled.endedObservation && !stalled.reportedError && !stalled.installRing, @"进度条长时间停滞");
         check([LGBuildNumber(@{@"buildNumber":@15}) isEqual:@"15"], @"数字构建号");
         check([LGResolveURL(@"//cdn.example.org/v.ipa",base).host isEqual:@"cdn.example.org"], @"跨域相对路径");
         check(LGResolveURL(@"/tmp/local.ipa",nil).isFileURL, @"本地源绝对路径");
@@ -512,6 +512,17 @@ int main(int argc, const char **argv) {
             check([saved isEqual:@[@10,@"hidden",@1,@2,@3,@4,@5,@6,@7,@8,@9]], @"文件夹跨页重排保留不可见成员的位置");
             check(!LGReorderMembers(@[@1,@2],@[@1,@3]) && !LGReorderMembers(@[@1,@2],@[@1,@1]), @"拒绝过期或重复成员");
             check([LGGridPreferenceKeys() containsObject:LGAsNew] && [LGGridPreferenceKeys() containsObject:LGByDate], @"备份和清除涵盖安装偏好与来源排序");
+        }
+        {
+            LGEntry *original = [LGEntry new], *copy = [LGEntry new];
+            original.bundleId = copy.bundleId = @"org.example.app";
+            original.folder = @"first.app";
+            copy.folder = @"second.app";
+            check([LGInstallIconKey(original.bundleId,@[original],nil,NO) isEqual:LGCustomizationKey(original)], @"来源更新定位唯一原图标");
+            check([LGInstallIconKey(original.bundleId,@[original,copy],copy,NO) isEqual:LGCustomizationKey(copy)], @"长按更新仅定位选中副本");
+            check(!LGInstallIconKey(original.bundleId,@[original,copy],nil,NO) && !LGInstallIconKey(original.bundleId,@[original],original,YES), @"同包不明确或安装为副本时不覆盖原图标");
+            check(!LGInstallIconKey(original.bundleId,@[copy],original,NO), @"目标已移除时不绑定其他图标");
+            check(!LGInstallIconKey(nil,@[one],nil,NO), @"无包标识时不猜测目标");
         }
         NSString *g1 = @"folder:1", *g2 = @"folder:2";
         NSArray *groups = LGAssignFolder(@[], k1, g1, @"工作");

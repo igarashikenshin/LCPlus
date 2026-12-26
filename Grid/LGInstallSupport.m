@@ -1,160 +1,72 @@
 #import "LGInstallSupport.h"
 #import <QuartzCore/QuartzCore.h>
 
-@implementation LGInstallHUD {
-    UILabel *_titleLabel;
-    UILabel *_statusLabel;
-    CAShapeLayer *_ring;
-    UIActivityIndicatorView *_spinner;
-    UIButton *_cancelButton;
-    UIView *_dial;
+@implementation LGInstallRing {
+    CAShapeLayer *_track, *_arc;
 }
 
-- (instancetype)initWithTitle:(NSString *)title status:(NSString *)status {
-    self = [super initWithFrame:CGRectZero];
-    if (!self) return nil;
-    self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.20];
-
-    UIView *card = [UIView new];
-    card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    card.layer.cornerRadius = 25.0;
-    card.layer.cornerCurve = kCACornerCurveContinuous;
-    card.layer.shadowColor = [UIColor blackColor].CGColor;
-    card.layer.shadowOpacity = 0.18;
-    card.layer.shadowRadius = 24.0;
-    card.layer.shadowOffset = CGSizeMake(0.0, 8.0);
-    [self addSubview:card];
-
-    UIStackView *stack = [UIStackView new];
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.alignment = UIStackViewAlignmentFill;
-    stack.spacing = 12.0;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [card addSubview:stack];
-
-    _titleLabel = [UILabel new];
-    _titleLabel.text = title;
-    _titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-    _titleLabel.textAlignment = NSTextAlignmentCenter;
-    _titleLabel.numberOfLines = 0;
-    _titleLabel.adjustsFontForContentSizeCategory = YES;
-    [stack addArrangedSubview:_titleLabel];
-
-    _statusLabel = [UILabel new];
-    _statusLabel.text = status;
-    _statusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    _statusLabel.textColor = [UIColor secondaryLabelColor];
-    _statusLabel.textAlignment = NSTextAlignmentCenter;
-    _statusLabel.numberOfLines = 0;
-    _statusLabel.adjustsFontForContentSizeCategory = YES;
-    [stack addArrangedSubview:_statusLabel];
-
-    UIView *progressRow = [UIView new];
-    progressRow.translatesAutoresizingMaskIntoConstraints = NO;
-    [progressRow.heightAnchor constraintEqualToConstant:56].active = YES;
-    [stack insertArrangedSubview:progressRow atIndex:0];
-    UIView *dial = _dial = [UIView new];
-    dial.translatesAutoresizingMaskIntoConstraints = NO;
-    dial.isAccessibilityElement = YES;
-    dial.accessibilityLabel = @"安装进度";
-    [progressRow addSubview:dial];
-    UIBezierPath *circle = [UIBezierPath bezierPathWithArcCenter:CGPointMake(28, 28) radius:24
-        startAngle:-M_PI_2 endAngle:3*M_PI_2 clockwise:YES];
-    CAShapeLayer *track = [CAShapeLayer layer];
-    _ring = [CAShapeLayer layer];
-    for (CAShapeLayer *layer in @[track, _ring]) {
-        layer.path = circle.CGPath;
-        layer.fillColor = nil;
-        layer.strokeColor = layer == track ? [UIColor.systemBlueColor colorWithAlphaComponent:0.16].CGColor : UIColor.systemBlueColor.CGColor;
-        layer.lineWidth = 4;
-        layer.lineCap = kCALineCapRound;
-        [dial.layer addSublayer:layer];
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.userInteractionEnabled = NO;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.46];
+    _track = [CAShapeLayer layer];
+    _arc = [CAShapeLayer layer];
+    for (CAShapeLayer *line in @[_track, _arc]) {
+        line.fillColor = nil;
+        line.strokeColor = [UIColor colorWithWhite:1 alpha:line == _arc ? 1 : 0.32].CGColor;
+        line.lineCap = kCALineCapRound;
+        [self.layer addSublayer:line];
     }
-    _ring.strokeEnd = 0;
-
-    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    _spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    _spinner.hidesWhenStopped = YES;
-    [progressRow addSubview:_spinner];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [dial.widthAnchor constraintEqualToConstant:56],
-        [dial.heightAnchor constraintEqualToConstant:56],
-        [dial.centerXAnchor constraintEqualToAnchor:progressRow.centerXAnchor],
-        [dial.centerYAnchor constraintEqualToAnchor:progressRow.centerYAnchor],
-        [_spinner.centerXAnchor constraintEqualToAnchor:progressRow.centerXAnchor],
-        [_spinner.centerYAnchor constraintEqualToAnchor:progressRow.centerYAnchor],
-    ]];
-
-    _cancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *buttonConfig = [UIButtonConfiguration plainButtonConfiguration];
-    buttonConfig.title = @"取消下载";
-    buttonConfig.baseForegroundColor = [UIColor systemRedColor];
-    _cancelButton.configuration = buttonConfig;
-    _cancelButton.translatesAutoresizingMaskIntoConstraints = NO;
-    _cancelButton.accessibilityIdentifier = @"LGInstallCancel";
-    [_cancelButton addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
-    [stack addArrangedSubview:_cancelButton];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:22.0],
-        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
-        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20.0],
-        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14.0],
-        [card.widthAnchor constraintEqualToConstant:300.0],
-        [card.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-        [card.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-    ]];
-
-    if (!UIAccessibilityIsReduceMotionEnabled()) {
-        card.transform = CGAffineTransformMakeScale(0.94, 0.94);
-        [UIView animateWithDuration:0.22 animations:^{ card.transform = CGAffineTransformIdentity; }];
-    }
-    [_spinner startAnimating];
-    _cancelButton.hidden = NO;
+    [self setProgress:-1];
     return self;
 }
 
-- (void)setStatus:(NSString *)status progress:(float)progress {
-    _statusLabel.text = status;
-    [_spinner stopAnimating];
-    CGFloat value = MIN(1.0f, MAX(0.0f, progress));
-    [CATransaction begin];
-    [CATransaction setAnimationDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.14];
-    _ring.strokeEnd = value;
-    [CATransaction commit];
-    _dial.accessibilityValue = [NSString stringWithFormat:@"%.0f%%", value * 100];
-}
-
-- (void)setIndeterminateWithStatus:(NSString *)status {
-    _statusLabel.text = status;
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat side = MIN(self.bounds.size.width, self.bounds.size.height);
+    if (side <= 0) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _ring.strokeEnd = 0;
-    [_ring removeAllAnimations];
+    UIBezierPath *path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(side/2, side/2)
+        radius:side*0.32 startAngle:-M_PI_2 endAngle:3*M_PI_2 clockwise:YES];
+    for (CAShapeLayer *line in @[_track, _arc]) {
+        line.bounds = CGRectMake(0, 0, side, side);
+        line.position = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+        line.path = path.CGPath;
+        line.lineWidth = MAX(1.5, side*0.065);
+    }
     [CATransaction commit];
-    _dial.accessibilityValue = status;
-    [_spinner startAnimating];
 }
 
-- (void)setCancelVisible:(BOOL)visible {
-    _cancelButton.hidden = !visible;
-    _cancelButton.enabled = visible;
+- (void)setProgress:(float)value {
+    BOOL waiting = value < 0;
+    BOOL animate = !UIAccessibilityIsReduceMotionEnabled();
+    BOOL spinning = [_arc animationForKey:@"waiting"] != nil;
+    if (waiting && animate && spinning) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGFloat end = waiting ? 0.24 : MIN(value, 1);
+    if (spinning) [_arc removeAnimationForKey:@"waiting"];
+    if (waiting && animate) {
+        CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+        spin.fromValue = @0;
+        spin.toValue = @(2*M_PI);
+        spin.duration = 0.9;
+        spin.repeatCount = HUGE_VALF;
+        [_arc addAnimation:spin forKey:@"waiting"];
+    }
+    if (waiting || !animate || spinning || end < _arc.strokeEnd) [_arc removeAnimationForKey:@"fill"];
+    else if (end > _arc.strokeEnd) {
+        CABasicAnimation *fill = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+        fill.fromValue = @((_arc.presentationLayer ?: _arc).strokeEnd);
+        fill.toValue = @(end);
+        fill.duration = 0.12;
+        [_arc addAnimation:fill forKey:@"fill"];
+    }
+    _arc.strokeEnd = end;
+    [CATransaction commit];
 }
-
-- (void)cancelTapped {
-    void (^cancel)(void) = self.onCancel;
-    if (cancel) cancel();
-}
-
-- (void)dismiss {
-    self.onCancel = nil;
-    self.userInteractionEnabled = NO;
-    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.15
-        animations:^{ self.alpha = 0; } completion:^(BOOL finished) { [self removeFromSuperview]; }];
-}
-
 @end
 
 @interface LGInstallDownloader () <NSURLSessionDownloadDelegate>
