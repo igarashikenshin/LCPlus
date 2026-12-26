@@ -35,6 +35,7 @@ static NSArray<NSString *> *LGGridPreferenceKeys(void);
 static NSSet *LGReferencedIcons(NSDictionary *customizations);
 static NSString *LGValidatedSort(NSString *mode);
 static NSString *const LGCustomizations;
+static NSString *const LGAsNew;
 
 @interface UIDocumentPickerViewController (LCModernCompatibility)
 - (instancetype)initForOpeningContentTypes:(NSArray *)types;
@@ -2845,7 +2846,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 3) return 3;
-    if (section == 1 && !LGPreferencesUIAvailable()) return 1;
+    if (section == 1) return LGPreferencesUIAvailable() ? 3 : 1;
     return 2;
 }
 
@@ -2857,6 +2858,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
     if (section == 0) return [_sidebarStyle isEqual:@"edgeSwipe"]
         ? @"从选定边缘向内滑动，列表会在起滑位置展开。"
         : @"从液态边框向内滑动打开列表。长按半秒拖动冰晶球，松手后自动贴边。";
+    if (section == 1 && LGPreferencesUIAvailable()) return @"安装同包应用时，默认优先覆盖唯一副本。开启后优先安装为新 App。请在 LC 弹窗中确认。";
     if (section == 1) return @"屏蔽仅影响侧边栏，运行中的应用仍可切换。";
     if (section == 2) return @"单开时可在侧边栏为各应用单独设置旋转。隐藏标题栏仅对多任务虚拟窗口生效。";
     if (section == 3) return @"备份包含网格布局、文件夹、屏蔽名单、自定义名称和图标。";
@@ -2922,6 +2924,15 @@ static void LCReleaseModalHostWindowIfUnused(void);
         sw.on = _defaultFollowRotate;
         [sw addTarget:self action:@selector(handleRotateDefaultChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
+    } else if (indexPath.section == 1 && indexPath.row == 2) {
+        cell.textLabel.text = @"安装为新 App";
+        cell.imageView.image = [UIImage systemImageNamed:@"plus.square.on.square"];
+        UISwitch *toggle = [UISwitch new];
+        toggle.on = [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew];
+        [toggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            [NSUserDefaults.standardUserDefaults setBool:[(UISwitch *)action.sender isOn] forKey:LGAsNew];
+        }] forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
     } else if (indexPath.section == 1 && indexPath.row == 0) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"侧边栏屏蔽名单";
@@ -2976,7 +2987,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 
 - (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 4) return indexPath.row == 1 ? indexPath : nil;
-    return indexPath.section == 1 || indexPath.section == 3 ? indexPath : nil;
+    return (indexPath.section == 1 && indexPath.row < 2) || indexPath.section == 3 ? indexPath : nil;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -5871,6 +5882,8 @@ static NSString *const LGManualPinned = @"LCGridLayout.manualPinned";
 static NSString *const LGManualOrigin = @"LCGridLayout.manualOrigin";
 static NSString *const LGLastAutomatic = @"LCGridLayout.lastAutomaticSort";
 static NSString *const LGFollowSort = @"LCGridLayout.followLCSort";
+static NSString *const LGAsNew = @"LCGridLayout.installAsNew";
+static NSString *const LGByDate = @"LCGridLayout.sourceByDate";
 static NSString *const LGFolders = @"LCGridLayout.folders";
 static NSString *const LGHiddenGroup = @"folder:hidden";
 static NSString *const LGHiddenTitle = @"隐藏应用";
@@ -5889,7 +5902,7 @@ static NSArray<NSString *> *LGGridPreferenceKeys(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         keys = @[LGColumns, LGNames, LGCompactTop, LGOrder, LGSpaces, LGIconScale,
-                 LGAppearance, LGCustomizations, LGAllowNativeList, LGFolders];
+                 LGAppearance, LGCustomizations, LGAllowNativeList, LGFolders, LGAsNew, LGByDate];
     });
     return keys;
 }
@@ -6434,6 +6447,21 @@ static NSDictionary<NSString *, LGEntry *> *LGFolderTiles(NSArray *folders, NSAr
     return tiles;
 }
 
+// Keep the slots of members omitted by the current visibility filter.
+static NSArray *LGReorderMembers(NSArray *saved, NSArray *ordered) {
+    NSSet *visible = [NSSet setWithArray:ordered];
+    if (visible.count != ordered.count) return nil;
+    NSMutableArray *result = saved.mutableCopy;
+    NSUInteger next = 0;
+    for (NSUInteger i = 0; i < saved.count; i++) {
+        if ([visible containsObject:saved[i]]) {
+            if (next >= ordered.count) return nil;
+            result[i] = ordered[next++];
+        }
+    }
+    return next == ordered.count ? result : nil;
+}
+
 static NSArray *LGGridSearch(NSArray<LGEntry *> *entries, NSString *query) {
     if (!query.length) return entries;
     NSMutableArray *matches = [NSMutableArray new];
@@ -6934,6 +6962,12 @@ static NSArray *LGSourceRows(NSArray<LGSourceApp *> *apps, NSDictionary *install
     [rows addObjectsFromArray:available];
     [rows addObjectsFromArray:current];
     return rows;
+}
+
+static NSArray *LGNewestFirst(NSArray *apps) {
+    return [apps sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(LGSourceApp *a, LGSourceApp *b) {
+        return [(b.latestVersion.published ?: NSDate.distantPast) compare:(a.latestVersion.published ?: NSDate.distantPast)];
+    }];
 }
 
 static BOOL LGMatchesRelease(LGSourceApp *target, NSString *identifier, NSString *version, NSString *build) {
@@ -7665,6 +7699,7 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeTapped)];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshTapped)];
+    [self configureSourceSort];
     self.refreshControl = [UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(refreshTapped) forControlEvents:UIControlEventValueChanged];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesDidUpdate:) name:LGSourceManagerDidUpdateNotification object:nil];
@@ -7680,6 +7715,28 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
 
 - (void)closeTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)configureSourceSort {
+    BOOL byDate = [NSUserDefaults.standardUserDefaults boolForKey:LGByDate];
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray *items = [NSMutableArray new];
+    for (NSInteger i = 0; i < 2; i++) {
+        UIAction *action = [UIAction actionWithTitle:i ? @"更新日期（最新优先）" : @"默认（可更新优先）"
+            image:nil identifier:nil handler:^(UIAction *sender) {
+                [NSUserDefaults.standardUserDefaults setBool:i forKey:LGByDate];
+                [weakSelf configureSourceSort];
+                [weakSelf applyFilter];
+                if (weakSelf.filteredApps.count)
+                    [weakSelf.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0] atScrollPosition:UITableViewScrollPositionTop animated:NO];
+            }];
+        action.state = byDate == i ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:action];
+    }
+    UIBarButtonItem *sort = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"arrow.up.arrow.down"]
+        menu:[UIMenu menuWithTitle:@"排序方式" children:items]];
+    sort.accessibilityLabel = @"排序方式";
+    self.navigationItem.rightBarButtonItems = @[self.navigationItem.rightBarButtonItem, sort];
 }
 
 - (void)refreshTapped {
@@ -7727,6 +7784,7 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     NSString *text = self.navigationItem.searchController.searchBar.text;
     NSString *query = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
     self.filteredApps = LGSourceRows(LGSourceManager.shared.apps, self.installedByBundleId, query, &_updates, &_installable);
+    if ([NSUserDefaults.standardUserDefaults boolForKey:LGByDate]) self.filteredApps = LGNewestFirst(self.filteredApps);
     if (self.filteredApps.count == 0) {
         UILabel *empty = [UILabel new];
         LGSourceManager *manager = [LGSourceManager shared];
@@ -7775,7 +7833,7 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     }
     LGSourceApp *app = self.filteredApps[indexPath.row];
     LGEntry *installed = self.installedByBundleId[app.bundleId];
-    BOOL canUpdate = (NSUInteger)indexPath.row < _updates;
+    BOOL canUpdate = LGSourceHasUpdateForEntry(app, installed);
     LGUpdateCell *cell = [tableView dequeueReusableCellWithIdentifier:@"UpdateCell" forIndexPath:indexPath];
     cell.nameLabel.text = app.name;
     if (canUpdate) {
@@ -7785,11 +7843,15 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     } else {
         cell.detailLabel.text = [NSString stringWithFormat:@"已安装 %@（最新）· %@", installed.version.length ? installed.version : @"未知版本", app.sourceName];
     }
+    if ([NSUserDefaults.standardUserDefaults boolForKey:LGByDate] && app.latestVersion.published) {
+        NSString *date = [NSDateFormatter localizedStringFromDate:app.latestVersion.published dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterNoStyle];
+        cell.detailLabel.text = [NSString stringWithFormat:@"%@ · %@", date, cell.detailLabel.text];
+    }
     UIImage *cachedIcon = (sLGSourceIcons && app.iconURL) ? [sLGSourceIcons objectForKey:app.iconURL.absoluteString] : nil;
     [cell setSourceIcon:cachedIcon];
     if (!cachedIcon) [self loadIconForApp:app];
 
-    cell.actionButton.hidden = installed && !canUpdate;
+    cell.actionButton.hidden = installed && !canUpdate && ![NSUserDefaults.standardUserDefaults boolForKey:LGAsNew];
     cell.latestIconView.hidden = !cell.actionButton.hidden;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -7815,12 +7877,56 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     detail.installed = installed != nil;
     detail.installedVersion = installed.version;
     detail.installedBuild = installed.buildVersion;
+    detail.asNew = installed && [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew];
     detail.canUpdate = LGSourceHasUpdateForEntry(app, installed);
     detail.onInstall = self.onInstall;
     detail.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     [self.navigationController pushViewController:detail animated:YES];
 }
 
+@end
+
+@interface LGFolderOrderController : UITableViewController
+@property(nonatomic, strong) NSMutableArray<LGEntry *> *items;
+@property(nonatomic, copy) void (^save)(NSArray *);
+@end
+
+@implementation LGFolderOrderController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.tableView.editing = YES;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancelOrder)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(saveOrder)];
+}
+- (void)cancelOrder { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)saveOrder {
+    NSMutableArray *keys = [NSMutableArray new];
+    for (LGEntry *entry in self.items) [keys addObject:LGCustomizationKey(entry)];
+    [self dismissViewControllerAnimated:YES completion:^{ self.save(keys); }];
+}
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return self.items.count; }
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    return @"拖动右侧把手调整顺序，每 9 个 App 一页";
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"member"] ?:
+        [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"member"];
+    LGEntry *app = self.items[path.row];
+    cell.textLabel.text = app.name;
+    cell.detailTextLabel.text = app.folder;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.showsReorderControl = YES;
+    return cell;
+}
+- (UITableViewCellEditingStyle)tableView:(UITableView *)table editingStyleForRowAtIndexPath:(NSIndexPath *)path {
+    return UITableViewCellEditingStyleNone;
+}
+- (BOOL)tableView:(UITableView *)table shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)path { return NO; }
+- (void)tableView:(UITableView *)table moveRowAtIndexPath:(NSIndexPath *)from toIndexPath:(NSIndexPath *)to {
+    LGEntry *item = self.items[from.row];
+    [self.items removeObjectAtIndex:from.row];
+    [self.items insertObject:item atIndex:to.row];
+}
 @end
 
 @interface LGCell : UICollectionViewCell
@@ -11362,6 +11468,28 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     LGNotifyPreferencesDidChange(@"folders");
 }
 
+- (void)sortFolder:(NSString *)ident {
+    LGEntry *folder = self.folderTiles[ident];
+    if (folder.members.count < 2 || self.presentedViewController) return;
+    LGFolderOrderController *editor = [[LGFolderOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    editor.title = folder.name;
+    editor.items = folder.members.mutableCopy;
+    __weak typeof(self) weakSelf = self;
+    editor.save = ^(NSArray *keys) {
+        NSMutableArray *groups = LGValidFolders([NSUserDefaults.standardUserDefaults arrayForKey:LGFolders]).mutableCopy;
+        for (NSUInteger i = 0; i < groups.count; i++) {
+            NSDictionary *group = groups[i];
+            if (![group[@"id"] isEqual:ident]) continue;
+            NSArray *apps = LGReorderMembers(group[@"apps"], keys);
+            if (!apps || [apps isEqual:group[@"apps"]]) return;
+            groups[i] = @{@"id":ident, @"name":group[@"name"], @"apps":apps};
+            [weakSelf saveFolders:groups];
+            return;
+        }
+    };
+    [self presentViewController:[[UINavigationController alloc] initWithRootViewController:editor] animated:YES completion:nil];
+}
+
 - (void)editFolderForEntry:(LGEntry *)entry {
     NSString *title = entry.groupID ? @"重命名文件夹" : @"新建文件夹";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -11569,6 +11697,12 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
         [actions addObject:LGMenuAction(@"打开隐藏应用", @"folder", ^{ [weakSelf switchFolder:LGHiddenGroup]; })];
         return [UIMenu menuWithTitle:entry.name children:actions];
     }
+    NSString *ident = entry.groupID ?: self.openFolderID;
+    if (ident && ![ident isEqual:LGHiddenGroup] && self.folderTiles[ident].members.count > 1) {
+        [actions addObject:LGMenuAction(@"文件夹内排序", @"arrow.up.arrow.down", ^{
+            [weakSelf runAfterGridMenu:^{ [weakSelf sortFolder:ident]; }];
+        })];
+    }
     if (entry.groupID) {
         [actions addObject:LGMenuAction(@"重命名文件夹", @"pencil", ^{ [weakSelf editFolderForEntry:entry]; })];
         UIAction *dissolve = LGMenuAction(@"解散文件夹", @"folder.badge.minus", ^{ [weakSelf confirmDissolveFolder:entry]; });
@@ -11581,7 +11715,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     [actions addObject:LGMenuAction(@"应用设置", @"gearshape", ^{ [weakSelf lgOpenAppSettingsForEntry:entry]; })];
     LGSourceApp *update = self.updatesByEntryKey[LGCustomizationKey(entry)];
     if (update) {
-        NSString *title = [NSString stringWithFormat:@"更新到 %@", update.latestVersion.version];
+        NSString *title = [NSString stringWithFormat:[NSUserDefaults.standardUserDefaults boolForKey:LGAsNew] ? @"安装为新 App %@" : @"更新到 %@", update.latestVersion.version];
         [actions addObject:LGMenuAction(title, @"arrow.down.circle", ^{ [weakSelf lgInstallSourceApp:update]; })];
     }
     if ([self lgEntryIsRunning:entry activeUUIDs:entry.hidden ? [self lgCachedRunningMultitaskUUIDs] : nil])
@@ -12430,9 +12564,35 @@ static void LGTick(void) {
 - (void)lg_earlyViewDidLayoutSubviews;
 @end
 
+// LC resolves the IPA and performs any required authentication before presenting this alert.
+// Use UIKit's default action, leaving confirmation and file replacement entirely to LC.
+static void LGPreferInstallAction(UIAlertController *alert) {
+    if (alert.preferredStyle != UIAlertControllerStyleAlert || alert.actions.count < 3) return;
+    NSBundle *host = LGGet(NSUserDefaults.class, @"lcMainBundle") ?: NSBundle.mainBundle;
+    if (![alert.title isEqual:[host localizedStringForKey:@"lc.appList.installation" value:nil table:nil]] ||
+        ![alert.message isEqual:[host localizedStringForKey:@"lc.appList.installReplaceTip" value:nil table:nil]]) return;
+    NSString *newTitle = [host localizedStringForKey:@"lc.appList.installAsNew" value:nil table:nil];
+    UIAlertAction *create = nil, *replace = nil;
+    NSUInteger replacements = 0, cancels = 0;
+    for (UIAlertAction *action in alert.actions) {
+        if (action.style == UIAlertActionStyleCancel) cancels++;
+        else if (action.style == UIAlertActionStyleDestructive && [action.title.pathExtension isEqual:@"app"]) {
+            replacements++;
+            replace = action;
+        } else if (!create && action.style == UIAlertActionStyleDefault && [action.title isEqual:newTitle]) create = action;
+        else return;
+    }
+    if (cancels != 1 || !create || !replacements) return;
+    BOOL asNew = [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew];
+    if (!asNew && replacements != 1) return;
+    UIAlertAction *choice = asNew ? create : replace;
+    if (choice.enabled) alert.preferredAction = choice;
+}
+
 @implementation UIViewController (LCGridEarlyMount)
 - (void)lg_earlyViewWillAppear:(BOOL)animated {
     [self lg_earlyViewWillAppear:animated];   // original IMP after the exchange
+    if ([self isKindOfClass:UIAlertController.class]) LGPreferInstallAction((UIAlertController *)self);
     if (!LGForcingLayout && LGIsAppListHost(self)) LGMountOverlay(self);
 }
 - (void)lg_earlyViewDidLayoutSubviews {

@@ -151,6 +151,19 @@ static void LGReadVersionDetails(LGSourceVersion *release, NSDictionary *row, BO
         release.downloadSize = MAX(0, [size longLongValue]);
 }
 
+static NSDate *LGPublishedDate(NSString *text) {
+    if (!text.length) return nil;
+    static NSISO8601DateFormatter *plain, *fraction;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        plain = [NSISO8601DateFormatter new];
+        fraction = [NSISO8601DateFormatter new];
+        fraction.formatOptions |= NSISO8601DateFormatWithFractionalSeconds;
+    });
+    if (text.length == 10) text = [text stringByAppendingString:@"T00:00:00Z"];
+    return [([text containsString:@"."] ? fraction : plain) dateFromString:text];
+}
+
 LGSourceVersion *LGBestVersionForApp(NSDictionary *app, NSURL *baseURL) {
     NSArray *versions = [app[@"versions"] isKindOfClass:NSArray.class] ? app[@"versions"] : @[];
     LGSourceVersion *best = nil;
@@ -170,6 +183,8 @@ LGSourceVersion *LGBestVersionForApp(NSDictionary *app, NSURL *baseURL) {
         LGReadVersionDetails(candidate, row, legacy);
         best = candidate;
     }
+    if (best && !best.releaseDate.length) best.releaseDate = LGSourceText(app[@"versionDate"]);
+    best.published = LGPublishedDate(best.releaseDate);
     return best;
 }
 

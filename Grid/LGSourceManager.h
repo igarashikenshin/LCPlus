@@ -9,6 +9,7 @@ FOUNDATION_EXPORT NSUserDefaults *LGAppGroupDefaults(void);
 @property(nonatomic, strong) NSURL *downloadURL;
 @property(nonatomic, copy) NSString *releaseNotes;
 @property(nonatomic, copy) NSString *releaseDate;
+@property(nonatomic, strong) NSDate *published;
 @property(nonatomic, copy) NSString *minimumOS;
 @property(nonatomic) int64_t downloadSize;
 @end

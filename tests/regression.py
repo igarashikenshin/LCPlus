@@ -404,6 +404,14 @@ int main(int argc, const char **argv) {
         check(parsed.count == 2 && [parsed.firstObject.summary isEqual:@"Summary"] &&
               [parsed.firstObject.subtitle isEqual:@"Subtitle"] && [parsed.firstObject.developerName isEqual:@"Dev"], @"读取应用详情");
         LGSourceVersion *release = parsed.firstObject.latestVersion;
+        {
+            LGSourceApp *offset = [LGSourceApp new], *missing = [LGSourceApp new];
+            offset.latestVersion = LGBestVersionForApp(@{@"version":@"1",@"downloadURL":@"x.ipa",@"versionDate":@"2026-12-16T19:00:00.123+08:00"},base);
+            missing.latestVersion = LGBestVersionForApp(@{@"version":@"1",@"downloadURL":@"x.ipa",@"versionDate":@"invalid"},base);
+            check(release.published && parsed.lastObject.latestVersion.published && offset.latestVersion.published &&
+                !missing.latestVersion.published, @"纯日期、毫秒、时区和无效日期解析");
+            check([LGNewestFirst(@[missing,parsed.lastObject,offset,parsed.firstObject]) isEqual:@[parsed.firstObject,offset,parsed.lastObject,missing]], @"按实际时间倒序，无日期置底");
+        }
         check([release.releaseNotes isEqual:@"Notes"] && release.downloadSize == 1024 &&
               [release.minimumOS isEqual:@"16.0"] && [release.releaseDate hasPrefix:@"2026-12-16"], @"更新说明及大小匹配最新构建");
         check(parsed.firstObject.phoneScreenshots.count == 1 &&
@@ -498,6 +506,13 @@ int main(int argc, const char **argv) {
         check([LGIconURLUnderSupport(hostSupport,@"icon.png").path isEqual:@"/host/Library/Application Support/LCGridLayout/Icons/icon.png"] &&
               !LGIconURLUnderSupport(hostSupport,@"../icon.png") && !LGIconURLUnderSupport(hostSupport,NSNull.null), @"侧边栏只使用宿主图标目录内的 PNG");
         check(LGValidCustomName(@"工作副本") && !LGValidCustomName(@"") && !LGValidCustomName(NSNull.null), @"有效自定义名优先，空值或损坏时回退");
+        {
+            NSArray *order = @[@10,@1,@2,@3,@4,@5,@6,@7,@8,@9];
+            NSArray *saved = LGReorderMembers(@[@1,@"hidden",@2,@3,@4,@5,@6,@7,@8,@9,@10],order);
+            check([saved isEqual:@[@10,@"hidden",@1,@2,@3,@4,@5,@6,@7,@8,@9]], @"文件夹跨页重排保留不可见成员的位置");
+            check(!LGReorderMembers(@[@1,@2],@[@1,@3]) && !LGReorderMembers(@[@1,@2],@[@1,@1]), @"拒绝过期或重复成员");
+            check([LGGridPreferenceKeys() containsObject:LGAsNew] && [LGGridPreferenceKeys() containsObject:LGByDate], @"备份和清除涵盖安装偏好与来源排序");
+        }
         NSString *g1 = @"folder:1", *g2 = @"folder:2";
         NSArray *groups = LGAssignFolder(@[], k1, g1, @"工作");
         groups = LGAssignFolder(groups,k2,g1,nil);

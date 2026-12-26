@@ -164,11 +164,11 @@ static NSString *LGReleaseLabel(NSString *version, NSString *build) {
     [self.body addArrangedSubview:header];
     UIStackView *actions = LGVerticalStack(10);
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    BOOL available = !self.installed || self.canUpdate;
+    BOOL available = self.asNew || !self.installed || self.canUpdate;
     UIButtonConfiguration *config = available ? UIButtonConfiguration.filledButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration;
     config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     config.buttonSize = UIButtonConfigurationSizeLarge;
-    config.title = available ? [NSString stringWithFormat:@"%@ %@", self.installed ? @"更新至" : @"安装",release.version] : @"已是最新版本";
+    config.title = available ? [NSString stringWithFormat:@"%@ %@", self.asNew ? @"安装为新 App" : self.installed ? @"更新至" : @"安装",release.version] : @"已是最新版本";
     button.configuration = config;
     button.enabled = available;
     button.accessibilityIdentifier = @"LGSourceDetailInstall";
@@ -195,15 +195,15 @@ static NSString *LGReleaseLabel(NSString *version, NSString *build) {
 }
 
 - (void)confirmInstall {
-    if (self.presentedViewController || (self.installed && !self.canUpdate)) return;
-    NSString *title = self.installed ? @"更新应用" : @"安装应用";
+    if (self.presentedViewController || (self.installed && !self.canUpdate && !self.asNew)) return;
+    NSString *title = self.asNew ? @"安装为新 App" : self.installed ? @"覆盖更新" : @"安装应用";
     LGSourceApp *app = self.app;
     NSString *message = [NSString stringWithFormat:@"%@\n版本 %@\n来源 %@", app.name,
                          LGReleaseLabel(app.latestVersion.version, app.latestVersion.buildVersion), app.sourceName];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:self.installed ? @"更新" : @"安装" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [alert addAction:[UIAlertAction actionWithTitle:self.asNew ? @"安装副本" : self.installed ? @"更新" : @"安装" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         UINavigationController *nav = weakSelf.navigationController;
         void (^install)(LGSourceApp *) = weakSelf.onInstall;
         if (!nav.presentingViewController || !install) return;

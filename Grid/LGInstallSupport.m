@@ -4,21 +4,21 @@
 @implementation LGInstallHUD {
     UILabel *_titleLabel;
     UILabel *_statusLabel;
-    UIProgressView *_progressView;
+    CAShapeLayer *_ring;
     UIActivityIndicatorView *_spinner;
     UIButton *_cancelButton;
-    UIView *_progressRow;
+    UIView *_dial;
 }
 
 - (instancetype)initWithTitle:(NSString *)title status:(NSString *)status {
     self = [super initWithFrame:CGRectZero];
     if (!self) return nil;
-    self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.38];
+    self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.20];
 
     UIView *card = [UIView new];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    card.layer.cornerRadius = 18.0;
+    card.layer.cornerRadius = 25.0;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     card.layer.shadowColor = [UIColor blackColor].CGColor;
     card.layer.shadowOpacity = 0.18;
@@ -50,27 +50,41 @@
     _statusLabel.adjustsFontForContentSizeCategory = YES;
     [stack addArrangedSubview:_statusLabel];
 
-    _progressRow = [UIView new];
-    _progressRow.translatesAutoresizingMaskIntoConstraints = NO;
-    [_progressRow.heightAnchor constraintEqualToConstant:24.0].active = YES;
-    [stack addArrangedSubview:_progressRow];
-
-    _progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-    _progressView.translatesAutoresizingMaskIntoConstraints = NO;
-    _progressView.progressTintColor = [UIColor systemBlueColor];
-    [_progressRow addSubview:_progressView];
+    UIView *progressRow = [UIView new];
+    progressRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [progressRow.heightAnchor constraintEqualToConstant:56].active = YES;
+    [stack insertArrangedSubview:progressRow atIndex:0];
+    UIView *dial = _dial = [UIView new];
+    dial.translatesAutoresizingMaskIntoConstraints = NO;
+    dial.isAccessibilityElement = YES;
+    dial.accessibilityLabel = @"安装进度";
+    [progressRow addSubview:dial];
+    UIBezierPath *circle = [UIBezierPath bezierPathWithArcCenter:CGPointMake(28, 28) radius:24
+        startAngle:-M_PI_2 endAngle:3*M_PI_2 clockwise:YES];
+    CAShapeLayer *track = [CAShapeLayer layer];
+    _ring = [CAShapeLayer layer];
+    for (CAShapeLayer *layer in @[track, _ring]) {
+        layer.path = circle.CGPath;
+        layer.fillColor = nil;
+        layer.strokeColor = layer == track ? [UIColor.systemBlueColor colorWithAlphaComponent:0.16].CGColor : UIColor.systemBlueColor.CGColor;
+        layer.lineWidth = 4;
+        layer.lineCap = kCALineCapRound;
+        [dial.layer addSublayer:layer];
+    }
+    _ring.strokeEnd = 0;
 
     _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     _spinner.translatesAutoresizingMaskIntoConstraints = NO;
     _spinner.hidesWhenStopped = YES;
-    [_progressRow addSubview:_spinner];
+    [progressRow addSubview:_spinner];
 
     [NSLayoutConstraint activateConstraints:@[
-        [_progressView.leadingAnchor constraintEqualToAnchor:_progressRow.leadingAnchor],
-        [_progressView.trailingAnchor constraintEqualToAnchor:_progressRow.trailingAnchor],
-        [_progressView.centerYAnchor constraintEqualToAnchor:_progressRow.centerYAnchor],
-        [_spinner.centerXAnchor constraintEqualToAnchor:_progressRow.centerXAnchor],
-        [_spinner.centerYAnchor constraintEqualToAnchor:_progressRow.centerYAnchor],
+        [dial.widthAnchor constraintEqualToConstant:56],
+        [dial.heightAnchor constraintEqualToConstant:56],
+        [dial.centerXAnchor constraintEqualToAnchor:progressRow.centerXAnchor],
+        [dial.centerYAnchor constraintEqualToAnchor:progressRow.centerYAnchor],
+        [_spinner.centerXAnchor constraintEqualToAnchor:progressRow.centerXAnchor],
+        [_spinner.centerYAnchor constraintEqualToAnchor:progressRow.centerYAnchor],
     ]];
 
     _cancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -93,21 +107,34 @@
         [card.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
     ]];
 
-    _progressView.progress = 0.0;
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        card.transform = CGAffineTransformMakeScale(0.94, 0.94);
+        [UIView animateWithDuration:0.22 animations:^{ card.transform = CGAffineTransformIdentity; }];
+    }
+    [_spinner startAnimating];
     _cancelButton.hidden = NO;
     return self;
 }
 
 - (void)setStatus:(NSString *)status progress:(float)progress {
     _statusLabel.text = status;
-    _progressView.hidden = NO;
     [_spinner stopAnimating];
-    _progressView.progress = MIN(1.0f, MAX(0.0f, progress));
+    CGFloat value = MIN(1.0f, MAX(0.0f, progress));
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.14];
+    _ring.strokeEnd = value;
+    [CATransaction commit];
+    _dial.accessibilityValue = [NSString stringWithFormat:@"%.0f%%", value * 100];
 }
 
 - (void)setIndeterminateWithStatus:(NSString *)status {
     _statusLabel.text = status;
-    _progressView.hidden = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _ring.strokeEnd = 0;
+    [_ring removeAllAnimations];
+    [CATransaction commit];
+    _dial.accessibilityValue = status;
     [_spinner startAnimating];
 }
 
@@ -123,7 +150,9 @@
 
 - (void)dismiss {
     self.onCancel = nil;
-    [self removeFromSuperview];
+    self.userInteractionEnabled = NO;
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.15
+        animations:^{ self.alpha = 0; } completion:^(BOOL finished) { [self removeFromSuperview]; }];
 }
 
 @end

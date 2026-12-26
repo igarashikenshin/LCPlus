@@ -13,7 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
-#define LCPLUS_VERSION "1.0.6"
+#define LCPLUS_VERSION "1.0.7"
 
 NS_ASSUME_NONNULL_BEGIN
 
