@@ -8813,6 +8813,7 @@ static void LGObserveImport(NSProgress *progress);
     self.updateButton.hidden = self.nativeMode || !onApps;
     if (!onApps) {
         self.activeGridMenu = nil;
+        [self scheduleNextIcon];
         self.afterGridMenu = nil;
         self.footerTapCount = 0;
         if (self.arranging) [self endLayoutMode];
@@ -10037,12 +10038,13 @@ static void LGObserveImport(NSProgress *progress);
     });
 }
 - (void)scheduleNextIcon {
-    if (self.iconDrainScheduled || self.iconQueue.count == 0) return;
+    if (self.iconDrainScheduled || self.activeGridMenu || self.iconQueue.count == 0) return;
     self.iconDrainScheduled = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.016 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         LGGridController *grid = weakSelf;
         if (!grid) return;
+        if (grid.activeGridMenu) { grid.iconDrainScheduled = NO; return; }
         BOOL launching = grid.lastLaunchTime > 0 && CACurrentMediaTime() - grid.lastLaunchTime < 0.35;
         NSUInteger index = 0;
         if (grid.dragPreview) {
@@ -11770,6 +11772,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
         LGGridController *grid = weakSelf;
         if (!grid || grid.activeGridMenu != configuration) return;
         grid.activeGridMenu = nil;
+        [grid scheduleNextIcon];
         dispatch_block_t action = grid.afterGridMenu;
         grid.afterGridMenu = nil;
         if (action && grid.onAppsTab && grid.viewIfLoaded.window && !grid.nativeMode) action();
@@ -11880,6 +11883,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     if (!cell.icon.window || ![cell.representedEntryKey isEqual:configuration.identifier]) return nil;
     UIPreviewParameters *params = [UIPreviewParameters new];
     params.backgroundColor = UIColor.clearColor;
+    params.shadowPath = [UIBezierPath bezierPath]; // nil inherits the icon outline.
     params.visiblePath = [UIBezierPath bezierPathWithRoundedRect:cell.icon.bounds cornerRadius:cell.icon.layer.cornerRadius];
     return [[UITargetedPreview alloc] initWithView:cell.icon parameters:params];
 }
