@@ -7731,6 +7731,7 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
 @end
 
 @interface LGCell : UICollectionViewCell
+@property(nonatomic, strong) UIView *menuAnchor;
 @property(nonatomic, strong) UIImageView *icon;
 @property(nonatomic, copy) NSString *representedEntryKey;
 @property(nonatomic, copy) NSString *requestedIconKey;
@@ -11883,9 +11884,26 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     if (!cell.icon.window || ![cell.representedEntryKey isEqual:configuration.identifier]) return nil;
     UIPreviewParameters *params = [UIPreviewParameters new];
     params.backgroundColor = UIColor.clearColor;
-    params.shadowPath = [UIBezierPath bezierPath]; // nil inherits the icon outline.
-    params.visiblePath = [UIBezierPath bezierPathWithRoundedRect:cell.icon.bounds cornerRadius:cell.icon.layer.cornerRadius];
-    return [[UITargetedPreview alloc] initWithView:cell.icon parameters:params];
+    UIView *source = cell.icon;
+    if (!cell.miniViews.count) {
+        // Animate a transparent sibling so UIKit never lifts or replaces the app artwork.
+        if (!cell.menuAnchor) {
+            cell.menuAnchor = [UIView new];
+            cell.menuAnchor.userInteractionEnabled = NO;
+            [cell.icon.superview insertSubview:cell.menuAnchor belowSubview:cell.icon];
+        }
+        cell.menuAnchor.frame = cell.icon.frame;
+        source = cell.menuAnchor;
+        params.shadowPath = [UIBezierPath bezierPath];
+    } else {
+        CGRect bounds = source.bounds;
+        CGFloat radius = source.layer.cornerRadius;
+        params.visiblePath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius];
+        CGFloat inset = MIN(6.0, MIN(bounds.size.width, bounds.size.height) * 0.1);
+        params.shadowPath = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(bounds, inset, inset)
+                                                      cornerRadius:MAX(0, radius - inset)];
+    }
+    return [[UITargetedPreview alloc] initWithView:source parameters:params];
 }
 
 - (UITargetedPreview *)collectionView:(UICollectionView *)collectionView contextMenuConfiguration:(UIContextMenuConfiguration *)configuration
