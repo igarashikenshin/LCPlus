@@ -11117,10 +11117,6 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     [self.panel addSubview:preview];
     [preview layoutIfNeeded];
     preview.alpha = 0.94;
-    preview.layer.shadowOpacity = 0.2;
-    preview.layer.shadowRadius = 8;
-    preview.layer.shadowOffset = CGSizeMake(0, 4);
-    preview.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:preview.bounds cornerRadius:14].CGPath;
     if (!UIAccessibilityIsReduceMotionEnabled()) [UIView animateWithDuration:0.24 delay:0
         usingSpringWithDamping:0.82 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
         preview.transform = CGAffineTransformMakeScale(1.065, 1.065);
@@ -11193,7 +11189,6 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         preview.transform = CGAffineTransformIdentity;
-        preview.layer.shadowOpacity = 0;
         if (target) preview.center = [self.collection convertPoint:target.center toView:self.panel];
         if (!target) preview.alpha = 0;
     } completion:^(BOOL finished) { [preview removeFromSuperview]; }];
