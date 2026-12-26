@@ -238,11 +238,8 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
     return apps;
 }
 
-- (void)refreshWithCompletion:(void (^)(BOOL))completion {
-    if (self.loading) {
-        if (completion) completion(NO);
-        return;
-    }
+- (void)refresh {
+    if (self.loading) return;
     NSArray<NSString *> *rawSources = LGSourceURLs();
     self.hasConfiguredSources = rawSources.count > 0;
     if (rawSources.count == 0) {
@@ -250,7 +247,6 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
         self.apps = @[];
         self.errors = @[@"请先在 LiveContainer 的 Sources 页面添加 AltStore / SideStore 源"];
         [[NSNotificationCenter defaultCenter] postNotificationName:LGSourceManagerDidUpdateNotification object:self];
-        if (completion) completion(NO);
         return;
     }
 
@@ -323,7 +319,6 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
             self.errors = errors;
             self.loading = NO;
             [[NSNotificationCenter defaultCenter] postNotificationName:LGSourceManagerDidUpdateNotification object:self];
-            if (completion) completion(apps.count > 0);
         });
     });
 }

@@ -51,7 +51,6 @@ xcrun --sdk iphoneos clang "${MAP_FLAGS[@]}" \
     -framework AVFoundation \
     -framework PhotosUI \
     -framework LocalAuthentication \
-    -framework CoreHaptics \
     -framework ImageIO \
     -I "${SCRIPT_DIR}" \
     -I "${SCRIPT_DIR}/Grid" \

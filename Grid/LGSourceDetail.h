@@ -1,6 +1,9 @@
 #import <UIKit/UIKit.h>
 #import "LGSourceManager.h"
 
+// Decodes a bounded thumbnail off the main thread and completes on the main queue.
+FOUNDATION_EXPORT NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^completion)(UIImage *));
+
 @interface LGSourceDetail : UIViewController
 @property(nonatomic, strong) LGSourceApp *app;
 @property(nonatomic, strong) UIImage *icon;

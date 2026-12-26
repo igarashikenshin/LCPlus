@@ -33,7 +33,7 @@ FOUNDATION_EXPORT NSUserDefaults *LGAppGroupDefaults(void);
 @property(nonatomic, assign) BOOL loading;
 @property(nonatomic, assign) BOOL hasConfiguredSources;
 + (instancetype)shared;
-- (void)refreshWithCompletion:(void (^)(BOOL success))completion;
+- (void)refresh;
 @end
 
 FOUNDATION_EXPORT NSComparisonResult LGCompareVersions(NSString *a, NSString *b);

@@ -70,109 +70,71 @@
 @end
 
 @interface LGInstallDownloader () <NSURLSessionDownloadDelegate>
-@property(nonatomic, strong) NSURL *url;
-@property(nonatomic, strong) NSURL *destinationURL;
-@property(nonatomic, strong, nullable) NSURLSession *session;
-@property(nonatomic, strong, nullable) NSURLSessionDownloadTask *task;
-@property(nonatomic, strong, nullable) NSURL *downloadedURL;
-@property(nonatomic, strong, nullable) NSError *finishError;
-@property(nonatomic, assign) BOOL reported;
-@property(nonatomic, assign) BOOL cancelled;
 @end
 
-@implementation LGInstallDownloader
+@implementation LGInstallDownloader {
+    NSURL *_url, *_destinationURL;
+    NSURLSession *_session;
+    NSError *_finishError;
+}
 
 - (instancetype)initWithURL:(NSURL *)url destinationURL:(NSURL *)destinationURL {
-    self = [super init];
-    if (!self) return nil;
-    _url = url;
-    _destinationURL = destinationURL;
+    if ((self = [super init])) {
+        _url = url;
+        _destinationURL = destinationURL;
+    }
     return self;
 }
 
 - (void)start {
-    if (self.session || self.reported || self.cancelled) return;
-    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration defaultSessionConfiguration];
+    if (_session || !self.completionBlock) return;
+    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.defaultSessionConfiguration;
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    configuration.timeoutIntervalForRequest = 30.0;
-    configuration.timeoutIntervalForResource = 60.0 * 20.0;
-    self.session = [NSURLSession sessionWithConfiguration:configuration
-                                                 delegate:self
-                                            delegateQueue:[NSOperationQueue mainQueue]];
-    self.task = [self.session downloadTaskWithURL:self.url];
-    [self.task resume];
+    configuration.timeoutIntervalForRequest = 30;
+    configuration.timeoutIntervalForResource = 20 * 60;
+    _session = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:NSOperationQueue.mainQueue];
+    [[_session downloadTaskWithURL:_url] resume];
 }
 
 - (void)cancel {
-    if (self.cancelled || self.reported) return;
-    self.cancelled = YES;
+    if (!_session) return;
     self.progressBlock = nil;
     self.completionBlock = nil;
-    [self.task cancel];
-    self.task = nil;
-    [self.session invalidateAndCancel];
-    self.session = nil;
-    [[NSFileManager defaultManager] removeItemAtURL:self.destinationURL error:nil];
+    [_session invalidateAndCancel];
+    _session = nil;
+    [NSFileManager.defaultManager removeItemAtURL:_destinationURL error:nil];
 }
 
-- (void)URLSession:(NSURLSession *)session
-      downloadTask:(NSURLSessionDownloadTask *)downloadTask
-      didWriteData:(int64_t)bytesWritten
- totalBytesWritten:(int64_t)totalBytesWritten
-totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
-    void (^progress)(int64_t, int64_t) = self.progressBlock;
-    if (progress) progress(totalBytesWritten, totalBytesExpectedToWrite);
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
+      didWriteData:(int64_t)bytes totalBytesWritten:(int64_t)received totalBytesExpectedToWrite:(int64_t)expected {
+    if (self.progressBlock) self.progressBlock(received, expected);
 }
 
-- (void)URLSession:(NSURLSession *)session
-      downloadTask:(NSURLSessionDownloadTask *)downloadTask
-didFinishDownloadingToURL:(NSURL *)location {
-    if (self.cancelled) return;
-    NSHTTPURLResponse *response = nil;
-    if ([downloadTask.response isKindOfClass:NSHTTPURLResponse.class]) {
-        response = (NSHTTPURLResponse *)downloadTask.response;
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
+    didFinishDownloadingToURL:(NSURL *)location {
+    if (session != _session) return;
+    if ([task.response isKindOfClass:NSHTTPURLResponse.class]) {
+        NSInteger status = ((NSHTTPURLResponse *)task.response).statusCode;
+        if (status < 200 || status >= 300) {
+            _finishError = [NSError errorWithDomain:@"LCPlusInstall" code:status userInfo:@{
+                NSLocalizedDescriptionKey:[NSString stringWithFormat:@"下载失败：HTTP %ld", (long)status]}];
+            return;
+        }
     }
-    if (response && (response.statusCode < 200 || response.statusCode >= 300)) {
-        self.finishError = [NSError errorWithDomain:@"LCPlusInstall"
-                                               code:response.statusCode
-                                           userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"下载失败：HTTP %ld", (long)response.statusCode]}];
-        return;
-    }
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtURL:self.destinationURL error:nil];
-    NSError *moveError = nil;
-    if ([fm moveItemAtURL:location toURL:self.destinationURL error:&moveError]) {
-        self.downloadedURL = self.destinationURL;
-    } else {
-        self.finishError = moveError ?: [NSError errorWithDomain:@"LCPlusInstall"
-                                                           code:-1
-                                                       userInfo:@{NSLocalizedDescriptionKey: @"无法保存下载的安装包。"}];
-    }
+    // The caller generates a unique destination for each download.
+    NSError *error = nil;
+    if (![NSFileManager.defaultManager moveItemAtURL:location toURL:_destinationURL error:&error]) _finishError = error;
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    if (self.cancelled) {
-        [session invalidateAndCancel];
-        return;
-    }
-    if (self.reported) return;
-    self.reported = YES;
-
-    NSError *finalError = self.finishError ?: error;
-    NSURL *fileURL = self.downloadedURL;
-    if (finalError) fileURL = nil;
-    if (!fileURL) {
-        [[NSFileManager defaultManager] removeItemAtURL:self.destinationURL error:nil];
-    }
-
+    if (session != _session) return;
+    [session finishTasksAndInvalidate];
+    _session = nil;
     void (^completion)(NSURL *, NSError *) = self.completionBlock;
     self.completionBlock = nil;
     self.progressBlock = nil;
-    self.task = nil;
-    [session invalidateAndCancel];
-    self.session = nil;
-
-    if (completion) completion(fileURL, finalError);
+    NSError *failure = _finishError ?: error;
+    if (completion) completion(failure ? nil : _destinationURL, failure);
 }
 
 @end

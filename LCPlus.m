@@ -15,7 +15,6 @@
 #import <PhotosUI/PhotosUI.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <QuartzCore/QuartzCore.h>
-#import <CoreHaptics/CoreHaptics.h>
 #import <ImageIO/ImageIO.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
@@ -6021,6 +6020,18 @@ static NSArray<NSArray *> *LGFolderPages(NSArray *members) {
     return pages.count ? pages : @[@[]];
 }
 
+// Moving across a boundary shifts one neighbour back, keeping pages full.
+static NSArray *LGMoveAcrossFolderPage(NSArray *members, id item, NSInteger direction) {
+    NSUInteger from = [members indexOfObject:item];
+    if (from == NSNotFound || (direction != -1 && direction != 1)) return nil;
+    NSInteger page = (NSInteger)(from / 9) + direction;
+    if (page < 0 || page * 9 >= (NSInteger)members.count) return nil;
+    NSMutableArray *next = members.mutableCopy;
+    [next removeObjectAtIndex:from];
+    [next insertObject:item atIndex:page * 9 + (direction < 0 ? 8 : 0)];
+    return next;
+}
+
 static CGAffineTransform LGFolderCollapse(CGRect card, CGRect icon) {
     if (CGRectIsEmpty(card) || CGRectIsEmpty(icon) ||
         icon.size.width >= card.size.width || icon.size.height >= card.size.height)
@@ -6069,123 +6080,15 @@ static dispatch_queue_t LGLogQueue(void) {
 static void LGLog(NSString *message) {
     dispatch_async(LGLogQueue(), ^{ LGAppendLog(message); });
 }
-// One retained engine, created on demand, with no audio events or audio-session
-// category changes. A successful API request never proves physical vibration.
-@interface LGHaptics : NSObject
-@property(nonatomic, strong) CHHapticEngine *engine;
-@property(nonatomic, strong) id<CHHapticPatternPlayer> player;
-@property(nonatomic) BOOL ready;
-@property(nonatomic) BOOL starting;
-+ (instancetype)shared;
-- (void)playInView:(UIView *)view;
-@end
-@implementation LGHaptics
-+ (instancetype)shared {
-    static LGHaptics *haptics;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ haptics = [self new]; });
-    return haptics;
-}
-- (void)systemFeedbackInView:(UIView *)view {
-    static char generatorKey;
-    UIImpactFeedbackGenerator *generator = objc_getAssociatedObject(view, &generatorKey);
-    if (!generator) {
-        if (@available(iOS 17.5, *)) {
-            generator = [UIImpactFeedbackGenerator feedbackGeneratorWithStyle:UIImpactFeedbackStyleHeavy forView:view];
-        } else {
-            generator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
-        }
-        objc_setAssociatedObject(view, &generatorKey, generator, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    [generator prepare];
-    [generator impactOccurredWithIntensity:1.0];
-    LGLog(@"Haptics UIKit request sent; physical output unconfirmed");
-}
-- (void)failedAtStage:(NSString *)stage error:(NSError *)error view:(UIView *)view {
-    self.ready = NO;
-    self.player = nil;
-    LGLog([NSString stringWithFormat:@"Haptics %@ failed: %@/%ld", stage, error.domain ?: @"unknown", (long)error.code]);
-    if (view.window && UIApplication.sharedApplication.applicationState == UIApplicationStateActive) [self systemFeedbackInView:view];
-}
-- (void)playPatternInView:(UIView *)view {
-    NSError *error = nil;
-    if (!self.player) {
-        CHHapticEvent *event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient parameters:@[
-            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0],
-            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.65]
-        ] relativeTime:0];
-        CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:&error];
-        if (pattern) self.player = [self.engine createPlayerWithPattern:pattern error:&error];
-    }
-    if (!self.player || ![self.player startAtTime:CHHapticTimeImmediate error:&error]) {
-        [self failedAtStage:@"player" error:error view:view];
-        return;
-    }
-    LGLog(@"Haptics Core Haptics request accepted; physical output unconfirmed");
-}
-- (void)playInView:(UIView *)view {
-    if (!view.window || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
-        LGLog(@"Haptics skipped: view detached or application inactive");
-        return;
-    }
-    if (!self.engine) {
-        BOOL supported = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
-        LGLog([NSString stringWithFormat:@"Haptics supportsHaptics=%d iOS=%@", supported, UIDevice.currentDevice.systemVersion]);
-        if (!supported) {
-            [self systemFeedbackInView:view];
-            return;
-        }
-        NSError *error = nil;
-        self.engine = [[CHHapticEngine alloc] initAndReturnError:&error];
-        if (!self.engine) {
-            [self failedAtStage:@"init" error:error view:view];
-            return;
-        }
-        self.engine.playsHapticsOnly = YES;
-        self.engine.autoShutdownEnabled = YES;
-        __weak typeof(self) weakSelf = self;
-        self.engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                weakSelf.ready = NO;
-                LGLog([NSString stringWithFormat:@"Haptics engine stopped: %ld", (long)reason]);
-            });
-        };
-        self.engine.resetHandler = ^{
-            dispatch_async(dispatch_get_main_queue(), ^{
-                weakSelf.ready = NO;
-                weakSelf.player = nil;
-                LGLog(@"Haptics engine reset; will recreate player on next interaction");
-            });
-        };
-    }
-    if (self.ready) {
-        [self playPatternInView:view];
-        return;
-    }
-    if (self.starting) return;
-    self.starting = YES;
-    CFTimeInterval requestedAt = CACurrentMediaTime();
-    __weak UIView *weakView = view;
-    [self.engine startWithCompletionHandler:^(NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.starting = NO;
-            self.ready = error == nil;
-            if (error) LGLog([NSString stringWithFormat:@"Haptics start result: %@/%ld", error.domain, (long)error.code]);
-            UIView *currentView = weakView;
-            // Do not deliver a late pulse after the user has left the interaction.
-            if (!currentView.window || UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
-                CACurrentMediaTime() - requestedAt > 0.5) {
-                LGLog(@"Haptics pending pulse discarded (expired or inactive)");
-                return;
-            }
-            if (error) [self failedAtStage:@"start" error:error view:currentView];
-            else [self playPatternInView:currentView];
-        });
-    }];
-}
-@end
 static void LGInteractionFeedback(UIView *view) {
-    [LGHaptics.shared playInView:view];
+    if (!view.window || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    UIImpactFeedbackGenerator *feedback;
+    if (@available(iOS 17.5, *)) {
+        feedback = [UIImpactFeedbackGenerator feedbackGeneratorWithStyle:UIImpactFeedbackStyleHeavy forView:view];
+    } else {
+        feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+    }
+    [feedback impactOccurred];
 }
 
 static NSString *LGDetectedVersion;
@@ -7011,6 +6914,64 @@ static BOOL LGReleaseOnDisk(LGSourceApp *target, NSArray<NSURL *> *roots) {
     return NO;
 }
 
+// A move within a volume preserves this identifier even if LC renames the app.
+static NSURL *LGImportBundle(NSArray<NSURL *> *roots, id identifier) {
+    NSURL *candidate = nil;
+    for (NSURL *root in roots) {
+        for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:root
+            includingPropertiesForKeys:@[NSURLFileResourceIdentifierKey, NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey]
+            options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+            if (![file.pathExtension isEqual:@"app"]) continue;
+            NSDictionary *attrs = [file resourceValuesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey,
+                NSURLFileResourceIdentifierKey] error:nil];
+            if (![attrs[NSURLIsDirectoryKey] boolValue] || [attrs[NSURLIsSymbolicLinkKey] boolValue]) continue;
+            if (identifier && ![identifier isEqual:attrs[NSURLFileResourceIdentifierKey]]) continue;
+            if (candidate) return nil;
+            candidate = file;
+        }
+    }
+    return candidate;
+}
+
+// Fast extractions can finish before the first progress sample. Only accept
+// one newly moved bundle, never a pre-existing copy or a hidden container.
+static NSURL *LGNewImportBundle(NSArray<NSURL *> *roots, NSSet *known, NSDate *since) {
+    if (!known || !since) return nil;
+    NSURL *match = nil;
+    for (NSURL *root in roots) {
+        for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:root includingPropertiesForKeys:nil
+            options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+            if (![file.pathExtension isEqual:@"app"] || [known containsObject:file.lastPathComponent]) continue;
+            struct stat st;
+            if (lstat(file.fileSystemRepresentation, &st) || !S_ISDIR(st.st_mode) ||
+                st.st_ctimespec.tv_sec < floor(since.timeIntervalSince1970)) continue;
+            BOOL exists = NO;
+            NSDictionary *meta = LCAppPlist([file URLByAppendingPathComponent:@"LCAppInfo.plist"], &exists);
+            if ((exists && !meta) || [meta[@"isHidden"] boolValue]) continue;
+            if (match) return nil;
+            match = file;
+        }
+    }
+    return match;
+}
+
+// Match only a unique addition. An existing copy can share the bundle ID.
+static NSString *LGNewInstallKey(NSString *identifier, NSDictionary *before, NSDictionary *after) {
+    if (!identifier.length || !before) return nil;
+    NSString *match = nil;
+    for (NSString *key in after) {
+        LGEntry *entry = after[key];
+        if (![entry.bundleId isEqual:identifier] || before[key]) continue;
+        if (match || entry.hidden) return nil;
+        match = key;
+    }
+    return match;
+}
+
+static NSUInteger LGPendingSlot(NSUInteger count, NSUInteger lastVisible) {
+    return lastVisible < count ? lastVisible : count;
+}
+
 #pragma mark - Final rendered icon cache
 
 static NSString *LGIconDigest(id components) {
@@ -7052,6 +7013,27 @@ static void LGDeclaredIconPaths(id value, NSMutableSet<NSString *> *paths) {
         for (NSString *suffix in @[@"", @".png", @"@2x.png", @"@3x.png", @".icon"]) [paths addObject:[value stringByAppendingString:suffix]];
     }
 }
+static NSURL *LGImportPNG(NSURL *bundle, NSDictionary *info) {
+    NSMutableSet *paths = [NSMutableSet new];
+    for (NSString *field in @[@"CFBundleIcons", @"CFBundleIcons~ipad"]) {
+        NSDictionary *icons = info[field];
+        if ([icons isKindOfClass:NSDictionary.class]) LGDeclaredIconPaths(icons[@"CFBundlePrimaryIcon"], paths);
+    }
+    LGDeclaredIconPaths(info[@"CFBundleIconFiles"] ?: info[@"CFBundleIconFile"], paths);
+    [paths addObjectsFromArray:@[@"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png", @"Icon.png"]];
+    NSURL *best = nil;
+    off_t size = 0;
+    for (NSString *path in paths) {
+        if (![path.pathExtension.lowercaseString isEqual:@"png"] || path.pathComponents.count != 1) continue;
+        NSURL *file = [bundle URLByAppendingPathComponent:path];
+        struct stat st;
+        if (lstat(file.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) || st.st_size <= size || st.st_size > 4194304) continue;
+        best = file;
+        size = st.st_size;
+    }
+    return best;
+}
+
 static NSString *LGIconResourceRevision(NSURL *bundleURL, NSDictionary *metadata) {
     NSMutableSet<NSString *> *paths = [NSMutableSet setWithObject:@"Assets.car"];
     // Also cover icons with nonstandard names. Exclude LC's border=YES caches:
@@ -7518,133 +7500,6 @@ static UIView *LGRunningLight(CGFloat size) {
 #pragma mark - 应用源与更新列表
 
 static NSCache<NSString *, UIImage *> *sLGSourceIcons;
-static NSMutableSet<NSString *> *sLGSourceIconRequests;
-
-
-@interface LGUpdateCell : UITableViewCell
-@property(nonatomic, strong) UIImageView *sourceIconView;
-@property(nonatomic, strong) UILabel *nameLabel;
-@property(nonatomic, strong) UILabel *detailLabel;
-@property(nonatomic, strong) UIButton *actionButton;
-@property(nonatomic, strong) UIImageView *latestIconView;
-@property(nonatomic, copy) void (^onAction)(void);
-- (void)setSourceIcon:(UIImage *)image;
-- (void)setActionTitle:(NSString *)title;
-@end
-
-@implementation LGUpdateCell
-
-- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
-    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
-    if (self) {
-        self.selectionStyle = UITableViewCellSelectionStyleDefault;
-        self.textLabel.hidden = YES;
-        self.detailTextLabel.hidden = YES;
-        _sourceIconView = [UIImageView new];
-        _sourceIconView.translatesAutoresizingMaskIntoConstraints = NO;
-        _sourceIconView.layer.cornerRadius = 10;
-        _sourceIconView.layer.cornerCurve = kCACornerCurveContinuous;
-        _sourceIconView.layer.masksToBounds = YES;
-        [self setSourceIcon:nil];
-
-        _nameLabel = [UILabel new];
-        _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _nameLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-        _nameLabel.textColor = UIColor.labelColor;
-        _nameLabel.numberOfLines = 1;
-        _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-
-        _detailLabel = [UILabel new];
-        _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _detailLabel.font = [UIFont systemFontOfSize:13.0];
-        _detailLabel.textColor = UIColor.secondaryLabelColor;
-        _detailLabel.numberOfLines = 2;
-        _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-
-        UIStackView *textStack = [[UIStackView alloc] initWithArrangedSubviews:@[_nameLabel, _detailLabel]];
-        textStack.translatesAutoresizingMaskIntoConstraints = NO;
-        textStack.axis = UILayoutConstraintAxisVertical;
-        textStack.alignment = UIStackViewAlignmentFill;
-        textStack.spacing = 2.0;
-
-        _actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        _actionButton.translatesAutoresizingMaskIntoConstraints = NO;
-        UIButtonConfiguration *config = [UIButtonConfiguration grayButtonConfiguration];
-        config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        config.contentInsets = NSDirectionalEdgeInsetsMake(6, 12, 6, 12);
-        _actionButton.configuration = config;
-        [_actionButton addTarget:self action:@selector(actionTapped) forControlEvents:UIControlEventTouchUpInside];
-        [_actionButton setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-        [_actionButton setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-
-        UIImage *checkImage = [UIImage systemImageNamed:@"checkmark.circle.fill"
-                                   withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:22.0 weight:UIImageSymbolWeightRegular]];
-        _latestIconView = [[UIImageView alloc] initWithImage:checkImage];
-        _latestIconView.translatesAutoresizingMaskIntoConstraints = NO;
-        _latestIconView.tintColor = UIColor.tertiaryLabelColor;
-        _latestIconView.contentMode = UIViewContentModeScaleAspectFit;
-        _latestIconView.hidden = YES;
-
-        UIStackView *trailingStack = [[UIStackView alloc] initWithArrangedSubviews:@[_actionButton, _latestIconView]];
-        trailingStack.translatesAutoresizingMaskIntoConstraints = NO;
-        trailingStack.axis = UILayoutConstraintAxisHorizontal;
-        trailingStack.alignment = UIStackViewAlignmentCenter;
-        trailingStack.spacing = 6.0;
-
-        [self.contentView addSubview:_sourceIconView];
-        [self.contentView addSubview:textStack];
-        [self.contentView addSubview:trailingStack];
-
-        [NSLayoutConstraint activateConstraints:@[
-            [_sourceIconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
-            [_sourceIconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [_sourceIconView.widthAnchor constraintEqualToConstant:44.0],
-            [_sourceIconView.heightAnchor constraintEqualToConstant:44.0],
-
-            [textStack.leadingAnchor constraintEqualToAnchor:_sourceIconView.trailingAnchor constant:12.0],
-            [textStack.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [textStack.trailingAnchor constraintEqualToAnchor:trailingStack.leadingAnchor constant:-10.0],
-
-            [trailingStack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
-            [trailingStack.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-        ]];
-    }
-    return self;
-}
-
-- (void)setSourceIcon:(UIImage *)image {
-    if (image) {
-        self.sourceIconView.image = image;
-        self.sourceIconView.contentMode = UIViewContentModeScaleAspectFill;
-        self.sourceIconView.backgroundColor = UIColor.clearColor;
-    } else {
-        self.sourceIconView.image = [UIImage systemImageNamed:@"app.fill"];
-        self.sourceIconView.contentMode = UIViewContentModeCenter;
-        self.sourceIconView.tintColor = UIColor.secondaryLabelColor;
-        self.sourceIconView.backgroundColor = UIColor.tertiarySystemFillColor;
-    }
-}
-
-- (void)setActionTitle:(NSString *)title {
-    UIButtonConfiguration *config = self.actionButton.configuration;
-    config.title = title;
-    self.actionButton.configuration = config;
-}
-
-- (void)actionTapped {
-    if (self.onAction) self.onAction();
-}
-
-- (void)prepareForReuse {
-    [super prepareForReuse];
-    self.onAction = nil;
-    self.actionButton.hidden = NO;
-    self.latestIconView.hidden = YES;
-    [self setSourceIcon:nil];
-}
-
-@end
-
 @interface LGUpdateListController : UITableViewController <UISearchResultsUpdating>
 @property(nonatomic, copy) void (^onInstall)(LGSourceApp *app);
 @property(nonatomic, copy) NSArray<LGSourceApp *> *filteredApps;
@@ -7654,54 +7509,41 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
 
 @implementation LGUpdateListController {
     NSUInteger _updates, _installable;
+    NSMutableSet<NSURL *> *_iconRequests;
 }
 
-- (void)loadIconForApp:(LGSourceApp *)app {
-    NSURL *url = app.iconURL;
-    if (!url) return;
-    if (!sLGSourceIcons) {
-        sLGSourceIcons = [NSCache new];
-        sLGSourceIcons.countLimit = 120;
-        sLGSourceIconRequests = [NSMutableSet new];
-    }
-    NSString *key = url.absoluteString;
-    if ([sLGSourceIcons objectForKey:key] || [sLGSourceIconRequests containsObject:key]) return;
-    [sLGSourceIconRequests addObject:key];
-    void (^finish)(NSData *) = ^(NSData *data) {
-        UIImage *image = data.length ? [UIImage imageWithData:data scale:UIScreen.mainScreen.scale] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [sLGSourceIconRequests removeObject:key];
-            if (image) [sLGSourceIcons setObject:image forKey:key];
-            if (!image) return;
-            for (NSIndexPath *path in self.tableView.indexPathsForVisibleRows) {
-                if (path.row < 0 || path.row >= (NSInteger)self.filteredApps.count) continue;
-                LGSourceApp *rowApp = self.filteredApps[path.row];
-                if (![rowApp.iconURL.absoluteString isEqualToString:key]) continue;
-                UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:path];
-                if ([cell isKindOfClass:[LGUpdateCell class]]) {
-                    [(LGUpdateCell *)cell setSourceIcon:image];
-                }
-            }
-        });
-    };
-    if (url.isFileURL) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            finish([NSData dataWithContentsOfURL:url]);
-        });
-        return;
-    }
-    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        finish(error ? nil : data);
-    }];
-    [task resume];
+- (void)loadIcon:(NSURL *)url {
+    if (!url || [_iconRequests containsObject:url]) return;
+    [_iconRequests addObject:url];
+    __weak typeof(self) weakSelf = self;
+    LGLoadSourceImage(url, 240, ^(UIImage *image) {
+        LGUpdateListController *list = weakSelf;
+        if (!list) return;
+        [list->_iconRequests removeObject:url];
+        if (!image) return;
+        [sLGSourceIcons setObject:image forKey:url.absoluteString];
+        for (NSIndexPath *path in list.tableView.indexPathsForVisibleRows) {
+            if ((NSUInteger)path.row >= list.filteredApps.count || ![list.filteredApps[path.row].iconURL isEqual:url]) continue;
+            UITableViewCell *cell = [list.tableView cellForRowAtIndexPath:path];
+            UIListContentConfiguration *content = [(UIListContentConfiguration *)cell.contentConfiguration copy];
+            content.image = image;
+            cell.contentConfiguration = content;
+        }
+    });
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"应用源与更新";
     self.definesPresentationContext = YES;
-    self.tableView.rowHeight = 78.0;
-    [self.tableView registerClass:[LGUpdateCell class] forCellReuseIdentifier:@"UpdateCell"];
+    if (!sLGSourceIcons) {
+        sLGSourceIcons = [NSCache new];
+        sLGSourceIcons.countLimit = 120;
+    }
+    _iconRequests = [NSMutableSet new];
+    self.tableView.estimatedRowHeight = 78;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"UpdateCell"];
     UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
     search.searchResultsUpdater = self;
     search.obscuresBackgroundDuringPresentation = NO;
@@ -7709,10 +7551,10 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     self.navigationItem.searchController = search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeTapped)];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshTapped)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshSources)];
     [self configureSourceSort];
     self.refreshControl = [UIRefreshControl new];
-    [self.refreshControl addTarget:self action:@selector(refreshTapped) forControlEvents:UIControlEventValueChanged];
+    [self.refreshControl addTarget:self action:@selector(refreshSources) forControlEvents:UIControlEventValueChanged];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesDidUpdate:) name:LGSourceManagerDidUpdateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hiddenVisibilityChanged:) name:LGHiddenVisibilityChanged object:nil];
     if (!self.installedByBundleId) [self reloadInstalled];
@@ -7750,18 +7592,9 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     self.navigationItem.rightBarButtonItems = @[self.navigationItem.rightBarButtonItem, sort];
 }
 
-- (void)refreshTapped {
-    [self refreshSources];
-}
-
 - (void)refreshSources {
-    LGSourceManager *manager = [LGSourceManager shared];
-    if (manager.loading) return;
     self.navigationItem.rightBarButtonItem.enabled = NO;
-    [manager refreshWithCompletion:^(BOOL success) {
-        self.navigationItem.rightBarButtonItem.enabled = YES;
-        [self.refreshControl endRefreshing];
-    }];
+    [LGSourceManager.shared refresh];
 }
 
 - (void)hiddenVisibilityChanged:(NSNotification *)notification {
@@ -7845,30 +7678,30 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     LGSourceApp *app = self.filteredApps[indexPath.row];
     LGEntry *installed = self.installedByBundleId[app.bundleId];
     BOOL canUpdate = LGSourceHasUpdateForEntry(app, installed);
-    LGUpdateCell *cell = [tableView dequeueReusableCellWithIdentifier:@"UpdateCell" forIndexPath:indexPath];
-    cell.nameLabel.text = app.name;
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"UpdateCell" forIndexPath:indexPath];
+    UIListContentConfiguration *content = UIListContentConfiguration.subtitleCellConfiguration;
+    content.text = app.name;
+    content.secondaryTextProperties.numberOfLines = 2;
+    content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
     if (canUpdate) {
-        cell.detailLabel.text = [NSString stringWithFormat:@"已安装 %@ → 可更新 %@ · %@", installed.version.length ? installed.version : @"未知版本", app.latestVersion.version, app.sourceName];
+        content.secondaryText = [NSString stringWithFormat:@"已安装 %@ → 可更新 %@ · %@", installed.version.length ? installed.version : @"未知版本", app.latestVersion.version, app.sourceName];
     } else if (!installed) {
-        cell.detailLabel.text = [NSString stringWithFormat:@"未安装 · %@ · %@", app.latestVersion.version, app.sourceName];
+        content.secondaryText = [NSString stringWithFormat:@"未安装 · %@ · %@", app.latestVersion.version, app.sourceName];
     } else {
-        cell.detailLabel.text = [NSString stringWithFormat:@"已安装 %@（最新）· %@", installed.version.length ? installed.version : @"未知版本", app.sourceName];
+        content.secondaryText = [NSString stringWithFormat:@"已安装 %@（最新）· %@", installed.version.length ? installed.version : @"未知版本", app.sourceName];
     }
     if ([NSUserDefaults.standardUserDefaults boolForKey:LGByDate] && app.latestVersion.published) {
         NSString *date = [NSDateFormatter localizedStringFromDate:app.latestVersion.published dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterNoStyle];
-        cell.detailLabel.text = [NSString stringWithFormat:@"%@ · %@", date, cell.detailLabel.text];
+        content.secondaryText = [NSString stringWithFormat:@"%@ · %@", date, content.secondaryText];
     }
-    UIImage *cachedIcon = (sLGSourceIcons && app.iconURL) ? [sLGSourceIcons objectForKey:app.iconURL.absoluteString] : nil;
-    [cell setSourceIcon:cachedIcon];
-    if (!cachedIcon) [self loadIconForApp:app];
-
-    cell.actionButton.hidden = installed && !canUpdate && ![NSUserDefaults.standardUserDefaults boolForKey:LGAsNew];
-    cell.latestIconView.hidden = !cell.actionButton.hidden;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    UIImage *image = app.iconURL ? [sLGSourceIcons objectForKey:app.iconURL.absoluteString] : nil;
+    content.image = image ?: [UIImage systemImageNamed:@"app.fill"];
+    content.imageProperties.maximumSize = CGSizeMake(44, 44);
+    content.imageProperties.reservedLayoutSize = CGSizeMake(44, 44);
+    content.imageProperties.cornerRadius = 10;
+    cell.contentConfiguration = content;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    [cell setActionTitle:@"详情"];
-    __weak typeof(self) weakSelf = self;
-    cell.onAction = ^{ [weakSelf showDetailsForApp:app]; };
+    if (!image) [self loadIcon:app.iconURL];
     return cell;
 }
 
@@ -7895,49 +7728,6 @@ static NSMutableSet<NSString *> *sLGSourceIconRequests;
     [self.navigationController pushViewController:detail animated:YES];
 }
 
-@end
-
-@interface LGFolderOrderController : UITableViewController
-@property(nonatomic, strong) NSMutableArray<LGEntry *> *items;
-@property(nonatomic, copy) void (^save)(NSArray *);
-@end
-
-@implementation LGFolderOrderController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.tableView.editing = YES;
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancelOrder)];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(saveOrder)];
-}
-- (void)cancelOrder { [self dismissViewControllerAnimated:YES completion:nil]; }
-- (void)saveOrder {
-    NSMutableArray *keys = [NSMutableArray new];
-    for (LGEntry *entry in self.items) [keys addObject:LGCustomizationKey(entry)];
-    [self dismissViewControllerAnimated:YES completion:^{ self.save(keys); }];
-}
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return self.items.count; }
-- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
-    return @"拖动右侧把手调整顺序，每 9 个 App 一页";
-}
-- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"member"] ?:
-        [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"member"];
-    LGEntry *app = self.items[path.row];
-    cell.textLabel.text = app.name;
-    cell.detailTextLabel.text = app.folder;
-    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    cell.showsReorderControl = YES;
-    return cell;
-}
-- (UITableViewCellEditingStyle)tableView:(UITableView *)table editingStyleForRowAtIndexPath:(NSIndexPath *)path {
-    return UITableViewCellEditingStyleNone;
-}
-- (BOOL)tableView:(UITableView *)table shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)path { return NO; }
-- (void)tableView:(UITableView *)table moveRowAtIndexPath:(NSIndexPath *)from toIndexPath:(NSIndexPath *)to {
-    LGEntry *item = self.items[from.row];
-    [self.items removeObjectAtIndex:from.row];
-    [self.items insertObject:item atIndex:to.row];
-}
 @end
 
 @interface LGCell : UICollectionViewCell
@@ -8274,11 +8064,15 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 @property(nonatomic) BOOL wasAway;
 @property(nonatomic, strong) LGInstallRing *installRing;
 @property(nonatomic, copy) NSString *installIconKey;
-@property(nonatomic, strong) UIImageView *installFallback;
+@property(nonatomic, strong) LGEntry *pendingInstall;
+@property(nonatomic, copy) NSString *pendingPage;
+@property(nonatomic) NSUInteger pendingSlot;
 @property(nonatomic, weak) UIViewController *progressInjector;
 @property(nonatomic, weak) UIProgressView *importSource;
 @property(nonatomic) CFTimeInterval importMissingSince;
-@property(nonatomic, strong) UILabel *importLabel;
+@property(nonatomic, strong) UIImage *importIcon;
+@property(nonatomic) NSInteger importProbe;
+@property(nonatomic, strong) id importBundleID;
 @property(nonatomic) BOOL importWasHidden, importEnded;
 @property(nonatomic) float importLastValue;
 @property(nonatomic) CFTimeInterval importLastChange;
@@ -8287,7 +8081,8 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 @property(nonatomic, strong) NSTimer *installProgressTimer;
 @property(nonatomic, strong) LGSourceApp *installTarget;
 @property(nonatomic) NSUInteger installGeneration;
-@property(nonatomic, weak) UIProgressView *nativeInstallProgressView;
+@property(nonatomic, weak) UIProgressView *mutedInstallBar;
+@property(nonatomic) CGFloat installBarAlpha;
 @property(nonatomic) CFTimeInterval installStartTime;
 @property(nonatomic) CFTimeInterval installLastChange;
 @property(nonatomic) float installLastProgress;
@@ -8332,6 +8127,7 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 @property(nonatomic, strong) NSIndexPath *pressIndexPath;
 @property(nonatomic, strong) LGEntry *pressEntry;
 @property(nonatomic) CGFloat lastTopInset;
+@property(nonatomic) CFTimeInterval installHeaderUntil;
 @property(nonatomic) UIEdgeInsets lastSafeInsets;
 @property(nonatomic, strong) NSMutableSet<NSString *> *pendingIcons;
 @property(nonatomic, strong) NSDictionary<NSString *, UIImage *> *transitionIcons;
@@ -8580,6 +8376,14 @@ static void LGObserveImport(NSProgress *progress);
     [self loadBackground];
     [self refresh];
 }
+// SwiftUI replaces the progress spinner with the add button during installation.
+// Keep the last stable button baseline until the toolbar finishes its transition.
+- (BOOL)lgHoldInstallHeader {
+    return !self.nativeMode && !self.layoutEditor &&
+        (self.installProgressTimer || (self.installRing && !self.installTarget) ||
+         CACurrentMediaTime() < self.installHeaderUntil);
+}
+
 - (CGFloat)lgTopInset {
     // Anchor on the bar's *buttons*, not on the bar's height. The bar grows by ~52pt
     // for the large title and again by ~52pt when the search field is revealed; both
@@ -8666,8 +8470,10 @@ static void LGObserveImport(NSProgress *progress);
             [self lgRefreshRunningBadges];
         }
     }
-    CGFloat top = [self lgTopInset];
     UIEdgeInsets safe = self.view.safeAreaInsets;
+    if ([self lgHoldInstallHeader] && self.lastTopInset > 0 &&
+        CGSizeEqualToSize(self.panel.bounds.size, self.view.bounds.size)) return;
+    CGFloat top = [self lgTopInset];
     if (fabs(top - self.lastTopInset) >= 1 || !UIEdgeInsetsEqualToEdgeInsets(safe, self.lastSafeInsets)) {
         [self.view setNeedsLayout];
     }
@@ -8681,7 +8487,10 @@ static void LGObserveImport(NSProgress *progress);
     BOOL sameSize = self.lastTopInset > 0 && CGSizeEqualToSize(self.panel.bounds.size, self.view.bounds.size);
     BOOL transitioning = self.navigationController.transitionCoordinator || self.presentedViewController ||
         self.activeGridMenu || self.folderCard || [self gridIsMoving] || !self.onAppsTab;
-    if (sameSize && transitioning) safe = self.lastSafeInsets;
+    if (sameSize && [self lgHoldInstallHeader]) {
+        safe.top = self.lastSafeInsets.top;
+        transitioning = YES;
+    } else if (sameSize && transitioning) safe = self.lastSafeInsets;
     CGFloat measured = sameSize && transitioning ? self.lastTopInset : [self lgTopInset];
     self.lastTopInset = LGStableGridTop(self.lastTopInset, measured, sameSize, transitioning);
     CGFloat top = self.lastTopInset + 2;
@@ -8798,7 +8607,7 @@ static void LGObserveImport(NSProgress *progress);
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe {
     // Probe first (once a second), then borrow the host's font before measuring the
     // line height, so the title is the same object the native page draws.
-    BOOL stable = !self.navigationController.transitionCoordinator && !self.presentedViewController &&
+    BOOL stable = ![self lgHoldInstallHeader] && !self.navigationController.transitionCoordinator && !self.presentedViewController &&
         !self.activeGridMenu && !self.folderCard && self.onAppsTab && ![self gridIsMoving];
     CGRect hostTitle = self.layoutEditor ? CGRectNull : (stable ? [self lgNativeTitleFrame] : self.cachedNativeTitleFrame);
     if (self.cachedNativeTitleFont && ![self.titleLabel.font isEqual:self.cachedNativeTitleFont]) {
@@ -8827,12 +8636,7 @@ static void LGObserveImport(NSProgress *progress);
         CGFloat hostX = CGRectGetMinX(hostTitle);
         if (hostX > 4 && hostX < 60) inset = hostX;
     }
-    BOOL importing = self.importLabel && !self.importLabel.hidden;
-    CGFloat right = w - inset - (self.layoutButton.hidden ? 0 : 76);
-    if (importing) {
-        self.importLabel.frame = CGRectMake(MAX(inset, right - 118), top + 13, MIN(118, MAX(0, right - inset)), titleHeight);
-    }
-    CGFloat buttonWidth = (self.layoutButton.hidden ? 0 : 76) + (importing ? 124 : 0);
+    CGFloat buttonWidth = self.layoutButton.hidden ? 0 : 76;
     CGRect titleFrame = CGRectMake(inset, top + 13, MAX(0, w - inset * 2 - buttonWidth), titleHeight);
     self.layoutButton.frame = CGRectMake(w - inset - 68, top + 13 + (titleHeight - 44) / 2, 68, 44);
     CGFloat headerHeight = self.searchRevealed ? 48 : 0;
@@ -8851,8 +8655,7 @@ static void LGObserveImport(NSProgress *progress);
         if (!CGSizeEqualToSize(snapshot.size, frame.size)) self.folderHomeSnapshot.bounds = (CGRect){CGPointZero, frame.size};
         self.folderHomeSnapshot.center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
         CGFloat labelHeight = ceil(self.folderTitle.font.lineHeight);
-        CGFloat headerBottom = importing ? CGRectGetMaxY(self.importLabel.frame) : top;
-        CGFloat minY = MAX(safe.top, headerBottom) + labelHeight + 20;
+        CGFloat minY = MAX(safe.top, top) + labelHeight + 20;
         CGFloat bottom = h - safe.bottom - (self.footer.hidden ? 12 : footerHeight + footerGap);
         CGFloat room = MAX(0, bottom - minY);
         CGRect area = CGRectMake(safe.left, minY, MAX(0, w - safe.left - safe.right), room);
@@ -9058,6 +8861,7 @@ static void LGObserveImport(NSProgress *progress);
             if (!self.displaySpaceIDs.count) return;
             NSInteger page = llround(scrollView.contentOffset.x / scrollView.bounds.size.width);
             page = MAX(0, MIN(page, (NSInteger)self.displaySpaceIDs.count - 1));
+            if (self.draggingCell) return;
             self.folderDots.currentPage = page;
             self.collection = self.spaceCollections[self.displaySpaceIDs[page]];
             return;
@@ -9127,7 +8931,6 @@ static void LGObserveImport(NSProgress *progress);
     config.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
     self.updateButton.configuration = config;
     NSUInteger count = self.updatesByEntryKey.count;
-    self.updateBadgeLabel.hidden = (count == 0 || self.installRing != nil);
     self.updateButton.accessibilityValue = count ? [NSString stringWithFormat:@"%lu 个可更新", (unsigned long)count] : nil;
     [self lgLayoutUpdateBadge];
 }
@@ -9156,6 +8959,10 @@ static void LGObserveImport(NSProgress *progress);
         }
     }
     self.updatesByEntryKey = updates;
+    [self lgRefreshVisibleUpdates];
+}
+
+- (void)lgRefreshVisibleUpdates {
     [self lgUpdateSourceButton];
     for (UICollectionView *collection in self.spaceCollections.allValues) {
         NSArray *items = [self entriesForCollection:collection];
@@ -9164,16 +8971,13 @@ static void LGObserveImport(NSProgress *progress);
             if (!path || path.item >= (NSInteger)items.count) continue;
             LGEntry *entry = items[path.item];
             [cell setUpdateAvailable:[self hasUpdate:entry]];
+            if (self.installRing) [self lgBindRing:cell entry:entry];
         }
     }
 }
 
 - (void)lgSourcesDidUpdate:(NSNotification *)notification {
-    void (^apply)(void) = ^{
-        [self lgRefreshUpdateState];
-    };
-    if ([NSThread isMainThread]) apply();
-    else dispatch_async(dispatch_get_main_queue(), apply);
+    [self lgRefreshUpdateState];
 }
 
 - (void)lgPreferencesDidChange:(NSNotification *)notification {
@@ -9186,8 +8990,10 @@ static void LGObserveImport(NSProgress *progress);
     NSString *kind = [notification.userInfo[@"kind"] isKindOfClass:NSString.class]
         ? notification.userInfo[@"kind"] : @"";
     if ([kind isEqualToString:@"folders"]) {
+        NSArray *groups = LGValidFolders([NSUserDefaults.standardUserDefaults arrayForKey:LGFolders]);
+        if ([groups isEqual:self.folders]) return;
         [self finishSpaceDragCancelled:YES];
-        self.folders = LGValidFolders([NSUserDefaults.standardUserDefaults arrayForKey:LGFolders]);
+        self.folders = groups;
         [self loadSpaceOrder:@[]];
         [self filter];
     } else if ([kind isEqualToString:@"restore"]) {
@@ -9223,13 +9029,13 @@ static void LGObserveImport(NSProgress *progress);
     if (self.sourceCheckStarted) return;
     self.sourceCheckStarted = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[LGSourceManager shared] refreshWithCompletion:nil];
+        [LGSourceManager.shared refresh];
     });
 }
 
 - (void)openSourceList {
     if (self.presentedViewController) return;
-    if (self.installRing) return;
+    if (self.installRing || self.arranging) return;
     LGUpdateListController *controller = [[LGUpdateListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     if (self.scanOrder && !self.needsReturnRefresh) [controller updateInstalledFromEntries:self.scanOrder];
     controller.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
@@ -9243,9 +9049,43 @@ static void LGObserveImport(NSProgress *progress);
     [self presentViewController:nav animated:YES completion:nil];
 }
 
+- (void)lgAddPendingApp:(LGSourceApp *)app {
+    // Display only. Never add a temporary item to the inventory or saved spaces.
+    LGEntry *pending = [LGEntry new];
+    pending.name = app.name ?: @"正在安装…";
+    pending.bundleId = app.bundleId;
+    pending.folder = NSUUID.UUID.UUIDString;
+    self.pendingInstall = pending;
+    self.pendingPage = self.currentSpaceID ?: LGHomeSpace;
+    self.installIconKey = LGCustomizationKey(pending);
+    pending.installedAt = NSDate.date;
+    self.pendingSlot = NSNotFound;
+    UICollectionView *page = self.collection;
+    if (!self.openFolderID && !self.search.text.length) {
+        // Use the last fully visible slot only when the next row is offscreen.
+        [page layoutIfNeeded];
+        NSUInteger last = NSNotFound;
+        for (NSIndexPath *path in page.indexPathsForVisibleItems) {
+            CGRect frame = [page layoutAttributesForItemAtIndexPath:path].frame;
+            if (CGRectContainsRect(page.bounds, frame) && (last == NSNotFound || path.item > (NSInteger)last))
+                last = path.item;
+        }
+        NSUInteger count = [self entriesForCollection:page].count;
+        if (last != NSNotFound) {
+            NSUInteger columns = [NSUserDefaults.standardUserDefaults integerForKey:LGColumns] == 5 ? 5 : 4;
+            CGRect frame = [page layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:last inSection:0]].frame;
+            CGFloat rowGap = ((UICollectionViewFlowLayout *)page.collectionViewLayout).minimumLineSpacing;
+            if (last + 1 < count || (count % columns == 0 &&
+                CGRectGetMaxY(frame) + rowGap + frame.size.height > CGRectGetMaxY(page.bounds)))
+                self.pendingSlot = last;
+        }
+        [UIView performWithoutAnimation:^{ [self filter]; }];
+    }
+}
+
 - (void)lgInstallSourceApp:(LGSourceApp *)app entry:(LGEntry *)entry {
     if (self.installRing) return;
-    if (LGImportTimer || (self.importLabel && !self.importLabel.hidden)) {
+    if (LGImportTimer) {
         [self showInstallError:@"正在安装其他应用，请稍后再试。"];
         return;
     }
@@ -9266,26 +9106,21 @@ static void LGObserveImport(NSProgress *progress);
 
     self.installIconKey = LGInstallIconKey(app.bundleId, self.entries, entry, [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew]);
     self.installRing = [[LGInstallRing alloc] initWithFrame:CGRectZero];
-    UIImageView *fallback = [[UIImageView alloc] initWithFrame:self.updateButton.bounds];
-    fallback.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    fallback.clipsToBounds = YES;
-    fallback.layer.cornerCurve = kCACornerCurveContinuous;
-    fallback.layer.cornerRadius = 10;
-    fallback.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    fallback.image = (!entry.hidden && app.iconURL ? [sLGSourceIcons objectForKey:app.iconURL.absoluteString] : nil) ?: [UIImage systemImageNamed:@"app.fill"];
-    self.installFallback = fallback;
-    [self.updateButton addSubview:fallback];
-    self.updateBadgeLabel.hidden = YES;
-    [self lgPlaceRingOn:fallback];
-    for (UICollectionView *page in self.spaceCollections.allValues) {
-        NSArray *items = [self entriesForCollection:page];
-        for (LGCell *cell in page.visibleCells) {
-            NSIndexPath *path = [page indexPathForCell:cell];
-            if (!path || path.item >= items.count) continue;
-            [cell setUpdateAvailable:[self hasUpdate:items[path.item]]];
-            [self lgBindRing:cell entry:items[path.item]];
+    if (!self.installIconKey && entry.hidden) self.installIconKey = LGCustomizationKey(entry);
+    if (!self.installIconKey) {
+        [self lgAddPendingApp:app];
+        LGEntry *pending = self.pendingInstall;
+        NSURL *url = app.iconURL;
+        if (url && ![sLGSourceIcons objectForKey:url.absoluteString]) {
+            __weak typeof(self) weakGrid = self;
+            LGLoadSourceImage(url, 240, ^(UIImage *image) {
+                if (!image || weakGrid.pendingInstall != pending) return;
+                [sLGSourceIcons setObject:image forKey:url.absoluteString];
+                [weakGrid lgRefreshPendingCell:pending];
+            });
         }
     }
+    [self lgRefreshVisibleUpdates];
 
     LGInstallDownloader *downloader = [[LGInstallDownloader alloc] initWithURL:url destinationURL:destinationURL];
     self.installDownloader = downloader;
@@ -9314,9 +9149,14 @@ static void LGObserveImport(NSProgress *progress);
 - (void)lgPlaceRingOn:(UIView *)icon {
     LGInstallRing *ring = self.installRing;
     if (!ring || !icon || ring.superview == icon) return;
-    self.installFallback.hidden = icon != self.installFallback;
     ring.frame = icon.bounds;
     [icon addSubview:ring];
+}
+
+- (UIImage *)pendingIcon {
+    if (self.importIcon) return self.importIcon;
+    NSString *url = self.installTarget.iconURL.absoluteString;
+    return (url ? [sLGSourceIcons objectForKey:url] : nil) ?: [UIImage systemImageNamed:@"app.fill"];
 }
 
 - (void)lgBindRing:(LGCell *)cell entry:(LGEntry *)entry {
@@ -9335,19 +9175,19 @@ static void LGObserveImport(NSProgress *progress);
         }
     }
     if (icon) [self lgPlaceRingOn:icon];
-    else if ([self.installRing isDescendantOfView:cell]) [self lgPlaceRingOn:self.installFallback];
+    else if ([self.installRing isDescendantOfView:cell]) [self.installRing removeFromSuperview];
 }
 
 - (void)collectionView:(UICollectionView *)collectionView didEndDisplayingCell:(UICollectionViewCell *)cell
     forItemAtIndexPath:(NSIndexPath *)path {
-    if ([self.installRing isDescendantOfView:cell]) [self lgPlaceRingOn:self.installFallback];
+    if ([self.installRing isDescendantOfView:cell]) [self.installRing removeFromSuperview];
 }
 
 - (void)lgCancelInstallDownload {
     LGInstallDownloader *downloader = self.installDownloader;
     self.installDownloader = nil;
     [downloader cancel];
-    [self lgFinishInstallWithRefresh:NO removeTemp:YES];
+    [self lgFinishInstallWithRefresh:NO removeTemp:NO];
 }
 
 - (void)lgDownloadFinishedWithFileURL:(NSURL *)fileURL error:(NSError *)error {
@@ -9369,10 +9209,10 @@ static void LGObserveImport(NSProgress *progress);
     self.installTempURL = fileURL;
     if (!self.installRing) return;
 
-    // 不再切到原生列表；解压/签名/替换确认仍由 LC 的原生流程处理。替换确认是浮在
-    // 网格上方的系统弹窗，网格内浮层继续显示安装进度。
+    // Keep LC’s progress readable for the icon ring, including the first frame.
     [self.installRing setProgress:-1];
     [self lgStartNativeInstallMonitoring];
+    [self lgMuteInstallBar:[self lgAppInstallBar]];
     [[NSNotificationCenter defaultCenter] postNotificationName:@"InstallAppNotification"
                                                         object:@{@"url": fileURL}];
 }
@@ -9461,35 +9301,195 @@ static void LGObserveImport(NSProgress *progress);
     return LGProgressViewInView(nav);
 }
 
-// LC owns the navigation bar. A percentage stays visible even if SwiftUI
-// replaces its progress view or fails to attach it during an external import.
+- (UIImage *)lgRenderBundleIcon:(NSURL *)bundle {
+    SEL selector = NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
+    __block UIImage *rendered = nil;
+    UIUserInterfaceStyle style = [self iconStyle];
+    UITraitCollection *traits = [UITraitCollection traitCollectionWithTraitsFromCollections:@[
+        self.traitCollection, [UITraitCollection traitCollectionWithUserInterfaceStyle:style]]];
+    @try {
+        [traits performAsCurrentTraitCollection:^{
+            if ([UIImage.class respondsToSelector:selector]) rendered = ((id (*)(id, SEL, id, NSInteger, BOOL))objc_msgSend)(UIImage.class, selector, bundle, style == UIUserInterfaceStyleDark ? 1 : 0, NO);
+        }];
+    } @catch (__unused NSException *e) { LGLog(@"Host icon rendering threw; retaining current image/placeholder"); }
+    return rendered;
+}
+
+// LC reads the extracted app's identifier before moving it. Capture the image
+// now, while both Info.plist and the asset catalog still share the same URL.
+- (void)lgCaptureImportBundle:(NSURL *)bundle identifier:(NSString *)identifier {
+    LGEntry *pending = self.pendingInstall;
+    if (!pending || self.installTarget || self.importIcon || !identifier.length ||
+        (pending.bundleId.length && ![pending.bundleId isEqual:identifier])) return;
+    for (LGEntry *entry in self.scanOrder)
+        if (entry.hidden && !LGSessionHiddenUnlocked && [entry.bundleId isEqual:identifier]) return;
+    NSDictionary *info = LCAppPlist([bundle URLByAppendingPathComponent:@"Info.plist"], NULL);
+    if (![info[@"CFBundleIdentifier"] isEqual:identifier] || [info[@"isHidden"] boolValue]) return;
+    NSString *key = LGInstallIconKey(identifier, self.entries, nil, [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew]);
+    if (key) {
+        self.installIconKey = key;
+        self.pendingInstall = nil;
+        self.pendingPage = nil;
+        [self filter];
+        [self lgRefreshVisibleUpdates];
+        return;
+    }
+    NSURL *png = LGImportPNG(bundle, info);
+    UIImage *image = png ? [UIImage imageWithContentsOfFile:png.path] : nil;
+    if (!image) image = [self lgRenderBundleIcon:bundle];
+    if (!image) { LGLog(@"Import preview: no image at extraction"); return; }
+    NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"];
+    if ([name isKindOfClass:NSString.class] && name.length) pending.name = name;
+    pending.bundleId = identifier;
+    self.installIconKey = LGCustomizationKey(pending);
+    self.importIcon = image;
+    [self lgRefreshPendingCell:pending];
+    LGLog(@"Import preview: captured at extraction");
+}
+
+// Inspect only LC's own extraction. Never reopen or unpack the IPA.
+- (void)lgReadImportMetadata {
+    LGEntry *pending = self.pendingInstall;
+    id fileID = self.importBundleID;
+    BOOL extracted = self.importProbe >= 5;
+    NSSet *known = extracted && !fileID && self.scanOrder ? [NSSet setWithArray:[self.scanOrder valueForKey:@"folder"]] : nil;
+    NSDate *since = pending.installedAt;
+    __weak typeof(self) weakGrid = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSURL *payload = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:@"Payload"];
+        struct stat st;
+        NSURL *bundle = nil;
+        if (lstat(payload.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode))
+            bundle = LGImportBundle(@[payload], fileID);
+        if (!bundle && extracted) {
+            NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
+            NSArray *roots = LCAppsRoots(docs);
+            bundle = fileID ? LGImportBundle(roots, fileID) : LGNewImportBundle(roots, known, since);
+        }
+        if (!bundle) return;
+        if (!fileID) {
+            id resource = nil;
+            [bundle getResourceValue:&resource forKey:NSURLFileResourceIdentifierKey error:nil];
+            if (resource) dispatch_async(dispatch_get_main_queue(), ^{
+                if (weakGrid.pendingInstall == pending) weakGrid.importBundleID = resource;
+            });
+        }
+        NSURL *plist = [bundle URLByAppendingPathComponent:@"Info.plist"];
+        if (![plist.URLByResolvingSymlinksInPath.URLByDeletingLastPathComponent.path isEqual:bundle.URLByResolvingSymlinksInPath.path]) return;
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:plist error:nil];
+        if ([info[@"isHidden"] boolValue]) return;
+        NSString *identifier = info[@"LCBundleIdentifier"] ?: info[@"CFBundleIdentifier"];
+        if (![identifier isKindOfClass:NSString.class] || !identifier.length) return;
+        NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"];
+        if (![name isKindOfClass:NSString.class] || !name.length) name = bundle.lastPathComponent.stringByDeletingPathExtension;
+        NSURL *icon = LGImportPNG(bundle, info);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LGGridController *grid = weakGrid;
+            if (!grid || grid.pendingInstall != pending || grid.installTarget || grid.importIcon) return;
+            if (pending.bundleId.length && ![pending.bundleId isEqual:identifier]) return;
+            for (LGEntry *entry in grid.scanOrder)
+                if (entry.hidden && !LGSessionHiddenUnlocked && [entry.bundleId isEqual:identifier]) return;
+            NSString *key = LGInstallIconKey(identifier, grid.entries, nil, [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew]);
+            if (key) {
+                grid.installIconKey = key;
+                grid.pendingInstall = nil;
+                grid.pendingPage = nil;
+                [grid filter];
+                [grid lgRefreshVisibleUpdates];
+                return;
+            }
+            BOOL changed = ![pending.bundleId isEqual:identifier] || ![pending.name isEqual:name];
+            pending.bundleId = identifier;
+            pending.name = name;
+            grid.installIconKey = LGCustomizationKey(pending);
+            // Never feed a partially written asset catalog to IconServices.
+            if (extracted && [NSFileManager.defaultManager fileExistsAtPath:plist.path])
+                grid.importIcon = [grid lgRenderBundleIcon:bundle];
+            if (changed || grid.importIcon) [grid lgRefreshPendingCell:pending];
+            if (icon && !grid.importIcon) LGLoadSourceImage(icon, 240, ^(UIImage *image) {
+                if (!image || weakGrid.pendingInstall != pending || weakGrid.importIcon) return;
+                weakGrid.importIcon = image;
+                [weakGrid lgRefreshPendingCell:pending];
+            });
+        });
+    });
+}
+
+- (void)lgRefreshPendingCell:(LGEntry *)pending {
+    UICollectionView *page = self.spaceCollections[self.pendingPage] ?: self.spaceCollections[LGHomeSpace];
+    if (!page) return;
+    NSUInteger index = [[self entriesForCollection:page] indexOfObject:pending];
+    if (index == NSNotFound || index >= (NSUInteger)[page numberOfItemsInSection:0]) return;
+    NSIndexPath *path = [NSIndexPath indexPathForItem:index inSection:0];
+    LGCell *cell = (LGCell *)[page cellForItemAtIndexPath:path];
+    if (!cell) return;
+    [UIView performWithoutAnimation:^{
+        cell.label.text = pending.name;
+        cell.accessibilityLabel = pending.name;
+        cell.representedEntryKey = self.installIconKey;
+        cell.icon.image = [self pendingIcon];
+        [self lgBindRing:cell entry:pending];
+    }];
+}
+
 - (void)lgDisplayImport:(BOOL)show value:(float)value {
-    BOOL active = self.importLabel && !self.importLabel.hidden;
-    if (show && !self.importLabel) {
-        self.importLabel = [UILabel new];
-        self.importLabel.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightMedium];
-        self.importLabel.textAlignment = NSTextAlignmentRight;
-        self.importLabel.adjustsFontSizeToFitWidth = YES;
-        [self.panel addSubview:self.importLabel];
+    if (self.installTarget) return;
+    if (!show) {
+        if (!self.installRing) return;
+        self.installHeaderUntil = CACurrentMediaTime() + 0.45;
+        [self.installRing removeFromSuperview];
+        self.installRing = nil;
+        self.installIconKey = nil;
+        if (self.pendingInstall && !self.importIcon) LGLog(@"Import preview: ended without image");
+        self.pendingInstall = nil;
+        self.pendingPage = nil;
+        self.importIcon = nil;
+        self.importProbe = 0;
+        self.importBundleID = nil;
+        // The next inventory refresh replaces the placeholder in one pass.
+        self.needsReturnRefresh = YES;
+        return;
     }
-    if (show) {
-        NSString *text = value > 0 ? [NSString stringWithFormat:@"正在安装 %.0f%%", value * 100] : @"正在处理安装包…";
-        if (![self.importLabel.text isEqual:text]) self.importLabel.text = text;
+    if (!self.installRing) {
+        if (self.arranging || self.draggingCell || !self.collection) return;
+        LGLog(@"Import preview: grid started");
+        self.installRing = [[LGInstallRing alloc] initWithFrame:CGRectZero];
+        [self lgAddPendingApp:nil];
+        [self lgRefreshVisibleUpdates];
     }
-    if (show != active) {
-        self.importLabel.hidden = !show;
-        [self.view setNeedsLayout];
+    [self.installRing setProgress:value > 0 ? value : -1];
+    // Coalesce skipped milestones when a small IPA finishes in one tick.
+    if (self.pendingInstall && !self.importIcon) {
+        NSInteger stage = value >= 0.96f ? 6 : value >= 0.80f ? 5 : value >= 0.75f ? 4 :
+                          value >= 0.40f ? 3 : value >= 0.15f ? 2 : value > 0 ? 1 : 0;
+        if (stage > self.importProbe) {
+            self.importProbe = stage;
+            [self lgReadImportMetadata];
+            if (stage == 5) {
+                // LC may be moving Payload while signing is still at zero.
+                LGEntry *pending = self.pendingInstall;
+                __weak typeof(self) weakGrid = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    if (weakGrid.pendingInstall == pending && !weakGrid.importIcon && weakGrid.importProbe == 5)
+                        [weakGrid lgReadImportMetadata];
+                });
+            }
+        }
     }
 }
 
 - (void)lgSyncExternalImport {
     if (LGImportTimer || self.layoutEditor) return;
-    if (self.installRing || self.nativeMode) {
+    if (self.installTarget || self.nativeMode) {
         [self lgDisplayImport:NO value:0];
         return;
     }
     UIProgressView *source = [self lgAppInstallBar];
-    BOOL active = self.importLabel && !self.importLabel.hidden;
+    if (!self.installRing && self.mutedInstallBar) {
+        if (source == self.mutedInstallBar && !source.hidden && source.progress >= self.importLastValue) return;
+        [self lgMuteInstallBar:nil];
+    }
+    BOOL active = self.installRing != nil;
     BOOL visible = source && !source.hidden;
     CFTimeInterval now = CACurrentMediaTime();
     float value = source.progress;
@@ -9510,31 +9510,24 @@ static void LGObserveImport(NSProgress *progress);
     self.importSource = source;
     self.importLastValue = value;
     self.importWasHidden = source && source.hidden;
+    if (state == LGImportVisible) [self lgMuteInstallBar:source];
     [self lgDisplayImport:state == LGImportVisible value:value];
     if (state == LGImportFinished || missed) self.needsReturnRefresh = YES;
 }
 
-- (UIProgressView *)lgFindNativeInstallProgressView {
-    UIProgressView *local = [self lgAppInstallBar];
-    if (local) return local;
-    NSMutableArray<UIViewController *> *stack = [NSMutableArray array];
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if (window.rootViewController) [stack addObject:window.rootViewController];
-        }
+// LC controls isHidden. Changing it would also change our completion signal.
+- (void)lgMuteInstallBar:(UIProgressView *)bar {
+    if (self.nativeMode) bar = nil;
+    UIProgressView *old = self.mutedInstallBar;
+    if (old != bar) {
+        if (old && old.alpha == 0) old.alpha = self.installBarAlpha;
+        self.mutedInstallBar = bar;
+        self.installBarAlpha = bar.alpha;
     }
-    while (stack.count) {
-        UIViewController *vc = stack.lastObject;
-        [stack removeLastObject];
-        if ([vc isKindOfClass:UINavigationController.class]) {
-            UIProgressView *progressView = LGProgressViewInView(((UINavigationController *)vc).navigationBar);
-            if (progressView) return progressView;
-        }
-        if (vc.presentedViewController) [stack addObject:vc.presentedViewController];
-        [stack addObjectsFromArray:vc.childViewControllers];
+    if (bar.alpha != 0) {
+        self.installBarAlpha = bar.alpha;
+        bar.alpha = 0;
     }
-    return nil;
 }
 
 - (void)lgPollNativeInstallProgress {
@@ -9543,11 +9536,10 @@ static void LGObserveImport(NSProgress *progress);
         return;
     }
     CFTimeInterval now = CACurrentMediaTime();
-    UIProgressView *progressView = self.nativeInstallProgressView;
-    if (!progressView.window) progressView = [self lgFindNativeInstallProgressView];
+    UIProgressView *progressView = [self lgAppInstallBar];
+    [self lgMuteInstallBar:progressView];
     NSProgress *tracked = LGImportProgress;
     if (tracked || (progressView && !progressView.isHidden)) {
-        self.nativeInstallProgressView = progressView;
         self.sawNativeInstallProgress = YES;
         self.installProgressTicks = 0;
         float value = tracked ? (float)tracked.fractionCompleted : progressView.progress;
@@ -9607,19 +9599,22 @@ static void LGObserveImport(NSProgress *progress);
 }
 
 - (void)lgFinishInstallWithRefresh:(BOOL)refresh removeTemp:(BOOL)removeTemp {
+    if (self.installProgressTimer) self.installHeaderUntil = CACurrentMediaTime() + 0.45;
     self.installTarget = nil;
     [self lgStopNativeInstallMonitoring];
     [self.installRing removeFromSuperview];
     self.installRing = nil;
     self.installIconKey = nil;
-    [self.installFallback removeFromSuperview];
-    self.installFallback = nil;
+    BOOL hadPlaceholder = self.pendingInstall != nil;
+    self.pendingInstall = nil;
+    self.pendingPage = nil;
+    if (hadPlaceholder && !refresh) [self filter];
     self.updateButton.menu = nil;
     self.updateButton.showsMenuAsPrimaryAction = NO;
     self.updateButton.accessibilityLabel = @"应用源与更新";
-    [self lgUpdateSourceButton];
-    if (!refresh) [self lgRefreshUpdateState];
-    self.nativeInstallProgressView = nil;
+    if (!refresh) [self lgRefreshVisibleUpdates];
+    if (self.mutedInstallBar.hidden || self.nativeMode) [self lgMuteInstallBar:nil];
+    else if (self.mutedInstallBar) self.importLastValue = self.mutedInstallBar.progress;
     self.sawNativeInstallProgress = NO;
     self.installProgressTicks = 0;
     if (removeTemp && self.installTempURL) {
@@ -9645,7 +9640,7 @@ static void LGObserveImport(NSProgress *progress);
     [LCPlus presentSettingsFromTopViewController];
 }
 - (void)applyMode {
-    if (self.nativeMode) [self finishSpaceDragCancelled:YES];
+    if (self.nativeMode) { [self lgMuteInstallBar:nil]; [self finishSpaceDragCancelled:YES]; }
     self.panel.hidden = self.nativeMode || !self.onAppsTab;
     self.updateButton.hidden = self.nativeMode || !self.onAppsTab;
     [self lgUpdateSwitchButton];
@@ -9728,7 +9723,7 @@ static void LGObserveImport(NSProgress *progress);
     NSDictionary *selection = LGSortPreferences();
     if (![selection isEqual:self.sortPreferences]) self.menuBindingID = [NSObject new];
     self.sortPreferences = selection;
-    if (!self.layoutEditor && self.arranging && self.followSort) [self setEditingGrid:NO];
+    if (!self.openFolderID && !self.layoutEditor && self.arranging && self.followSort) [self setEditingGrid:NO];
     self.folders = LGValidFolders([NSUserDefaults.standardUserDefaults arrayForKey:LGFolders]);
     LGGridController *owner = self.layoutOwner;
     self.scanOrder = owner.scanOrder ?: LGReadApps(YES);
@@ -9744,7 +9739,40 @@ static void LGObserveImport(NSProgress *progress);
         self.allEntriesByKey = owner.allEntriesByKey;
     } else {
         NSMutableDictionary *byKey = [NSMutableDictionary dictionaryWithCapacity:all.count];
-        for (LGEntry *entry in all) byKey[LGCustomizationKey(entry)] = entry;
+        for (LGEntry *entry in all) {
+            NSString *key = LGCustomizationKey(entry);
+            byKey[key] = entry;
+        }
+        // The progress observer may have ended already. The old grid still
+        // owns the visible placeholder until displaySortedApps replaces it.
+        LGEntry *pending = self.pendingInstall;
+        LGCell *preview = nil;
+        UICollectionView *page = self.collection;
+        NSArray *items = [self entriesForCollection:page];
+        for (LGCell *cell in page.visibleCells) {
+            NSIndexPath *path = [page indexPathForCell:cell];
+            if (!path || (NSUInteger)path.item >= items.count) continue;
+            LGEntry *item = items[path.item];
+            if (item.url || item.groupID || (pending && pending != item) ||
+                ![cell.representedEntryKey isEqual:LGCustomizationKey(item)]) continue;
+            pending = item;
+            preview = cell;
+            break;
+        }
+        NSString *installed = LGNewInstallKey(pending.bundleId, self.allEntriesByKey, byKey);
+        if (installed) {
+            if (self.pendingInstall) {
+                self.installIconKey = installed;
+                self.pendingInstall = nil;
+                self.pendingPage = nil;
+            }
+            if (preview.icon.image && !LGCustomization(byKey[installed])[@"icon"]) {
+                // Identity keys are temporary fallbacks, never rendered cache keys.
+                NSMutableDictionary *images = [self.transitionIcons mutableCopy] ?: [NSMutableDictionary new];
+                images[installed] = preview.icon.image;
+                self.transitionIcons = images;
+            }
+        }
         if (!self.layoutEditor) LGPruneOrphanedCustomizations(byKey);
         self.allEntriesByKey = byKey;
     }
@@ -9774,6 +9802,7 @@ static void LGObserveImport(NSProgress *progress);
     NSArray *groups = LGDisplayFolders(self.folders, hidden);
     self.folderTiles = LGFolderTiles(groups, self.entries);
     if (self.openFolderID && !self.folderTiles[self.openFolderID]) {
+        if (self.arranging) [self setEditingGrid:NO];
         self.openFolderID = nil;
         self.search.text = @"";
     }
@@ -9797,7 +9826,7 @@ static void LGObserveImport(NSProgress *progress);
     self.titleLabel.text = self.layoutEditor ? @"自订布局" : @"App";
     self.folderTitle.text = folder.name;
     self.footer.hidden = folder && ![folder.groupID isEqual:LGHiddenGroup];
-    self.layoutButton.hidden = folder || !self.arranging;
+    self.layoutButton.hidden = !self.arranging;
     [self.layoutButton setTitle:@"完成" forState:UIControlStateNormal];
     [self.view setNeedsLayout];
     [self rebuildSpaces:results];
@@ -9880,7 +9909,7 @@ static void LGObserveImport(NSProgress *progress);
     return [self iconKeyForEntry:entry context:[self iconRenderingContext]];
 }
 - (NSString *)iconKeyForEntry:(LGEntry *)entry context:(NSString *)context {
-    if (!context || !entry || entry.groupID) return nil; // Wait for attached, resolved traits; never assume light.
+    if (!context || !entry.url || entry.groupID) return nil; // Wait for attached, resolved traits; never assume light.
     if (!entry.iconRevision) entry.iconRevision = LGIconResourceRevision(entry.url, entry.iconMetadata);
     id filename = LGCustomization(entry)[@"icon"];
     NSURL *custom = LGCustomIconURL(filename);
@@ -9897,6 +9926,11 @@ static void LGObserveImport(NSProgress *progress);
         cell.miniKeys = nil;
         [cell lgShowPlaceholder];
         cell.representedEntryKey = identity;
+    }
+    if (!entry.url && !entry.groupID) {
+        cell.requestedIconKey = nil;
+        cell.icon.image = [self pendingIcon];
+        return;
     }
     if (entry.groupID) {
         cell.requestedIconKey = nil;
@@ -9938,8 +9972,9 @@ static void LGObserveImport(NSProgress *progress);
         [cell lgShowIcon:image animated:changingExisting];
         cell.displayedIconKey = key;
     } else {
-        // Keep an existing final image of this app during a real appearance change.
-        // A newly bound cell stays neutral; never flash an unrelated/raw bundle PNG.
+        // Keep the old image on updates. A new install can move to a different
+        // sorted slot, so carry its preview by identity until rendering finishes.
+        if (!cell.icon.image) [cell lgShowIcon:self.transitionIcons[identity] animated:NO];
         [self requestIconForEntry:entry key:key];
     }
 }
@@ -10055,17 +10090,7 @@ static void LGObserveImport(NSProgress *progress);
     LGRenderedIconCache *cache = LGRenderedIconCache.shared;
     UIImage *icon = [cache.memory objectForKey:key];
     if (!icon) {
-        SEL selector = NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
-        __block UIImage *rendered = nil;
-        UIUserInterfaceStyle style = [self iconStyle];
-        UITraitCollection *traits = [UITraitCollection traitCollectionWithTraitsFromCollections:@[
-            self.traitCollection, [UITraitCollection traitCollectionWithUserInterfaceStyle:style]]];
-        @try {
-            [traits performAsCurrentTraitCollection:^{
-                if ([UIImage.class respondsToSelector:selector]) rendered = ((id (*)(id, SEL, id, NSInteger, BOOL))objc_msgSend)(UIImage.class, selector, entry.url, style == UIUserInterfaceStyleDark ? 1 : 0, NO);
-            }];
-        } @catch (__unused NSException *e) { LGLog(@"Host icon rendering threw; retaining current image/placeholder"); }
-        icon = rendered;
+        icon = [self lgRenderBundleIcon:entry.url];
         if (!icon) {
             [self.failedIcons addObject:key];
             LGLog(@"Final icon unavailable; retry on refresh (no raw PNG substitution)");
@@ -10082,7 +10107,7 @@ static void LGObserveImport(NSProgress *progress);
     LGEntry *entry = items[indexPath.item];
     [collectionView deselectItemAtIndexPath:indexPath animated:NO];
     if (self.arranging) return;
-    if ([self.installIconKey isEqual:LGCustomizationKey(entry)]) return;
+    if ((!entry.url && !entry.groupID) || [self.installIconKey isEqual:LGCustomizationKey(entry)]) return;
     if (entry.groupID) { [self switchFolder:entry.groupID]; return; }
     // Hidden entries are shown only after unlocking, so they must stay launchable;
     // only damaged metadata (or a stale hidden entry) is dropped here.
@@ -10763,6 +10788,11 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
             pageEntries[space[@"id"]] = items;
         }
         self.displaySpaceIDs = [self.spaces valueForKey:@"id"];
+        if (self.pendingInstall && !self.arranging) {
+            NSString *page = pageEntries[self.pendingPage] ? self.pendingPage : LGHomeSpace;
+            NSMutableArray *items = pageEntries[page];
+            [items insertObject:self.pendingInstall atIndex:LGPendingSlot(items.count, self.pendingSlot)];
+        }
     }
     for (NSString *key in self.spaceCollections.allKeys) {
         if (![self.displaySpaceIDs containsObject:key]) {
@@ -10804,7 +10834,11 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     UICollectionView *current = self.collection;
     NSString *page = current.accessibilityIdentifier ?: LGHomeSpace;
     NSArray *old = previous[page], *next = pageEntries[page];
-    BOOL canMove = !self.pressEntry && !self.folderCard && !self.search.text.length &&
+    BOOL replacingPending = NO;
+    for (LGEntry *item in old) {
+        if (!item.url && !item.groupID) { replacingPending = YES; break; }
+    }
+    BOOL canMove = !self.pendingInstall && !replacingPending && !self.pressEntry && !self.folderCard && !self.search.text.length &&
         !self.activeGridMenu && self.onAppsTab && current.window &&
         !self.navigationController.transitionCoordinator && ![self gridIsMoving] &&
         [self.loadedSpaces containsObject:page] && !UIAccessibilityIsReduceMotionEnabled();
@@ -10960,19 +10994,23 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     NSArray<LGEntry *> *items = [self entriesForCollection:self.collection];
     NSUInteger from = [items indexOfObject:self.pressEntry];
     if (from == NSNotFound || index == from || index >= items.count) return;
-    NSArray *raw = self.spaces[LGSpaceIndex(self.spaces, self.currentSpaceID)][@"apps"];
-    NSString *target = LGCustomizationKey(items[index]);
-    NSMutableArray *without = [raw mutableCopy]; [without removeObject:key];
-    NSUInteger destination = [without indexOfObject:target];
-    if (destination == NSNotFound) return;
-    if (index > from) destination++;
-    self.spaces = LGMoveSpaceApp(self.spaces, key, self.currentSpaceID, destination);
+    if (!self.openFolderID) {
+        NSUInteger page = LGSpaceIndex(self.spaces, self.currentSpaceID);
+        if (page == NSNotFound) return;
+        NSArray *raw = self.spaces[page][@"apps"];
+        NSString *target = LGCustomizationKey(items[index]);
+        NSMutableArray *without = [raw mutableCopy]; [without removeObject:key];
+        NSUInteger destination = [without indexOfObject:target];
+        if (destination == NSNotFound) return;
+        if (index > from) destination++;
+        self.spaces = LGMoveSpaceApp(self.spaces, key, self.currentSpaceID, destination);
+    }
     // Only one collection changes during an in-page drag. Preserve its visible cells.
     NSMutableArray *updated = [items mutableCopy];
     [updated removeObjectAtIndex:from];
     [updated insertObject:self.pressEntry atIndex:index];
     NSMutableDictionary *map = [self.spaceEntries mutableCopy];
-    map[self.currentSpaceID] = updated;
+    map[self.collection.accessibilityIdentifier] = updated;
     self.spaceEntries = map;
     NSIndexPath *source = [NSIndexPath indexPathForItem:from inSection:0];
     NSIndexPath *dest = [NSIndexPath indexPathForItem:index inSection:0];
@@ -10980,7 +11018,27 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
         [UIView performWithoutAnimation:^{ [self.collection moveItemAtIndexPath:source toIndexPath:dest]; }];
     } else [self.collection moveItemAtIndexPath:source toIndexPath:dest];
 }
+- (NSArray *)orderedFolderMembers {
+    NSMutableArray *members = [NSMutableArray new];
+    for (NSString *page in self.displaySpaceIDs) [members addObjectsFromArray:self.spaceEntries[page]];
+    return members;
+}
+
 - (void)crossSpaceEdge:(NSInteger)direction {
+    if (self.openFolderID) {
+        NSArray *members = LGMoveAcrossFolderPage([self orderedFolderMembers], self.pressEntry, direction);
+        if (!members) return;
+        NSInteger page = self.folderDots.currentPage + direction;
+        if (page < 0 || page >= (NSInteger)self.displaySpaceIDs.count) return;
+        [self rebuildSpaces:members];
+        if (!self.draggingCell) return;
+        self.folderDots.currentPage = page;
+        self.collection = self.spaceCollections[self.displaySpaceIDs[page]];
+        self.spaceTransitioning = !UIAccessibilityIsReduceMotionEnabled();
+        self.spaceAnimationUntil = CACurrentMediaTime() + 1;
+        [self spaceControlChanged:self.folderDots];
+        return;
+    }
     NSString *key = LGCustomizationKey(self.pressEntry);
     NSArray *next = LGTransferSpaceApp(self.spaces, key, self.currentSpaceID, direction, NSUUID.UUID.UUIDString);
     if (next == self.spaces) return;
@@ -11022,7 +11080,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
         if (now < self.spaceAnimationUntil) return;
         [self layoutSpacesAligned:YES]; // Recover if UIKit cancelled a scrolling completion.
     }
-    CGRect viewport = self.spacesPager.frame;
+    CGRect viewport = [self.spacesPager convertRect:self.spacesPager.bounds toView:self.panel];
     CGPoint local = CGPointMake(finger.x-viewport.origin.x, finger.y-viewport.origin.y);
     NSInteger edge = LGDragEdge(local.x, local.y, viewport.size.width, viewport.size.height);
     if (edge != self.dragEdge) { self.dragEdge = edge; self.dragEdgeSince = now; }
@@ -11069,6 +11127,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     } completion:nil];
     self.spacesPager.scrollEnabled = NO;
     self.spaceControl.enabled = NO;
+    self.folderDots.enabled = NO;
     for (UICollectionView *collection in self.spaceCollections.allValues) collection.scrollEnabled = NO;
     [cell.contentView.layer removeAnimationForKey:@"lg.drop"];
     cell.contentView.alpha = 0;
@@ -11081,23 +11140,30 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     if (!self.draggingCell) { self.pressEntry = nil; return; }
     [self.dragTimer invalidate]; self.dragTimer = nil;
     self.draggingCell = NO;
-    if (cancelled) { self.spaces = self.dragOriginalSpaces; self.currentSpaceID = self.dragOriginalSpaceID; }
-    self.spaces = LGNormalizeSpaces(self.spaces, self.allEntriesByKey.allKeys);
+    BOOL folder = self.openFolderID != nil;
+    if (!folder) {
+        if (cancelled) { self.spaces = self.dragOriginalSpaces; self.currentSpaceID = self.dragOriginalSpaceID; }
+        self.spaces = LGNormalizeSpaces(self.spaces, self.allEntriesByKey.allKeys);
+        if (!cancelled) [self saveOrder];
+    }
     self.dragOriginalSpaces = nil;
     self.dragOriginalSpaceID = nil;
     self.spaceAnimationUntil = 0;
-    // A move within the current page already updated its cells and data.
-    // Rebuild only when cancellation or page normalization changes the mapping.
-    NSArray *pageIDs = [self.spaces valueForKey:@"id"];
-    if (cancelled || ![self.displaySpaceIDs isEqual:pageIDs] || self.spaceTransitioning ||
-        self.collection != self.spaceCollections[self.currentSpaceID]) {
+    self.folderDots.enabled = YES;
+    if (folder && cancelled) {
+        NSArray *members = self.folderTiles[self.openFolderID].members;
+        NSUInteger index = [members indexOfObject:self.pressEntry];
+        if (index != NSNotFound) self.folderDots.currentPage = index / 9;
+        [self rebuildSpaces:members];
+    } else if (!folder && (cancelled || ![self.displaySpaceIDs isEqual:[self.spaces valueForKey:@"id"]] ||
+        self.spaceTransitioning || self.collection != self.spaceCollections[self.currentSpaceID])) {
         [self rebuildSpaces:nil];
     } else {
-        self.spacesPager.scrollEnabled = pageIDs.count > 1;
+        if (self.spaceTransitioning) [self layoutSpacesAligned:YES];
+        self.spacesPager.scrollEnabled = self.displaySpaceIDs.count > 1;
         self.spaceControl.enabled = YES;
         for (UICollectionView *page in self.spaceCollections.allValues) page.scrollEnabled = YES;
     }
-    if (!cancelled) [self saveOrder];
     LGCell *preview = self.dragPreview; self.dragPreview = nil;
     [self.collection layoutIfNeeded];
     NSUInteger idx = [[self entriesForCollection:self.collection] indexOfObject:self.pressEntry];
@@ -11108,6 +11174,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     for (NSUInteger i = 0; i < preview.miniKeys.count; i++)
         if (preview.miniKeys[i].length && preview.miniViews[i].image)
             [target acceptImage:preview.miniViews[i].image key:preview.miniKeys[i]];
+    if (folder && !cancelled) [self saveFolderOrder];
     if (cancelled || UIAccessibilityIsReduceMotionEnabled()) {
         [preview removeFromSuperview]; self.pressEntry = nil; return;
     }
@@ -11152,6 +11219,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 
 - (void)setEditingGrid:(BOOL)editing {
     self.arranging = editing;
+    if (self.folderCard) self.folderBackdrop.accessibilityLabel = editing ? @"完成整理" : @"关闭文件夹";
     self.longPress.enabled = editing;
     self.layoutButton.hidden = !editing;
     [self.layoutButton setTitle:@"完成" forState:UIControlStateNormal];
@@ -11190,7 +11258,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 }
 
 - (void)beginArranging {
-    if (self.openFolderID || self.search.text.length || self.arranging || !self.onAppsTab) return;
+    if (self.pendingInstall || self.openFolderID || self.search.text.length || self.arranging || !self.onAppsTab) return;
     if (self.followSort) return;
     [self.view endEditing:YES];
     [self setSearchRevealed:NO animated:NO];
@@ -11446,12 +11514,12 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 
 - (BOOL)accessibilityPerformEscape {
     if (!self.folderCard) return [super accessibilityPerformEscape];
-    [self switchFolder:nil];
+    [self endLayoutMode];
     return YES;
 }
 
 - (void)endLayoutMode {
-    if (self.openFolderID) { [self switchFolder:nil]; return; }
+    if (self.openFolderID && !self.arranging) { [self switchFolder:nil]; return; }
     if (self.layoutEditor) {
         self.layoutButton.enabled = NO;
         [self finishSpaceDragCancelled:YES];
@@ -11475,13 +11543,15 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 }
 
 - (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
-    if (!self.arranging || self.followSort || self.openFolderID || self.search.text.length) return;
+    if (!self.arranging || (!self.openFolderID && self.followSort) || self.search.text.length) return;
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan: {
             if (self.spacesPager.decelerating || self.spacesPager.dragging || self.spaceTransitioning || self.presentedViewController) return;
             NSIndexPath *path = [self.collection indexPathForItemAtPoint:[gesture locationInView:self.collection]];
             NSArray *items = [self entriesForCollection:self.collection];
             if (!path || path.item >= (NSInteger)items.count) return;
+            LGEntry *dragged = items[path.item];
+            if (!dragged.url && !dragged.groupID) return;
             self.pressIndexPath = path;
             self.pressEntry = items[path.item];
             [self beginSpaceDrag];
@@ -11492,7 +11562,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
             break;
         case UIGestureRecognizerStateEnded: {
             if (!self.draggingCell) return;
-            BOOL outside = !CGRectContainsPoint(self.spacesPager.frame, [gesture locationInView:self.panel]);
+            BOOL outside = !CGRectContainsPoint(self.spacesPager.bounds, [gesture locationInView:self.spacesPager]);
             if (!outside) {
                 [self layoutSpacesAligned:YES];
                 [self moveDraggedAppToVisibleIndex:[self dragTargetIndexAtPoint:[gesture locationInView:self.collection]]];
@@ -11513,25 +11583,31 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 }
 
 - (void)sortFolder:(NSString *)ident {
+    if (self.folderTiles[ident].members.count < 2 || self.presentedViewController) return;
+    if (!self.openFolderID) [self switchFolder:ident];
+    if ([self.openFolderID isEqual:ident]) [self setEditingGrid:YES];
+}
+
+- (void)saveFolderOrder {
+    NSString *ident = self.openFolderID;
+    NSArray *members = [self orderedFolderMembers];
     LGEntry *folder = self.folderTiles[ident];
-    if (folder.members.count < 2 || self.presentedViewController) return;
-    LGFolderOrderController *editor = [[LGFolderOrderController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    editor.title = folder.name;
-    editor.items = folder.members.mutableCopy;
-    __weak typeof(self) weakSelf = self;
-    editor.save = ^(NSArray *keys) {
-        NSMutableArray *groups = LGValidFolders([NSUserDefaults.standardUserDefaults arrayForKey:LGFolders]).mutableCopy;
-        for (NSUInteger i = 0; i < groups.count; i++) {
-            NSDictionary *group = groups[i];
-            if (![group[@"id"] isEqual:ident]) continue;
-            NSArray *apps = LGReorderMembers(group[@"apps"], keys);
-            if (!apps || [apps isEqual:group[@"apps"]]) return;
-            groups[i] = @{@"id":ident, @"name":group[@"name"], @"apps":apps};
-            [weakSelf saveFolders:groups];
-            return;
-        }
-    };
-    [self presentViewController:[[UINavigationController alloc] initWithRootViewController:editor] animated:YES completion:nil];
+    if (members.count != folder.members.count || [members isEqual:folder.members]) return;
+    NSMutableArray *keys = [NSMutableArray new];
+    for (LGEntry *app in members) [keys addObject:LGCustomizationKey(app)];
+    NSMutableArray *groups = LGValidFolders([NSUserDefaults.standardUserDefaults arrayForKey:LGFolders]).mutableCopy;
+    for (NSUInteger i = 0; i < groups.count; i++) {
+        NSDictionary *group = groups[i];
+        if (![group[@"id"] isEqual:ident]) continue;
+        NSArray *apps = LGReorderMembers(group[@"apps"], keys);
+        if (!apps) return;
+        groups[i] = @{@"id":ident, @"name":group[@"name"], @"apps":apps};
+        // Keep the live cells in place during the drop animation.
+        folder.members = members;
+        self.folders = groups;
+        [self saveFolders:groups];
+        return;
+    }
 }
 
 - (void)editFolderForEntry:(LGEntry *)entry {
@@ -11732,7 +11808,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
 - (UIMenu *)menuForEntry:(LGEntry *)entry {
     __weak typeof(self) weakSelf = self;
     NSMutableArray *actions = [NSMutableArray new];
-    if (!self.followSort && !self.openFolderID && !self.search.text.length) {
+    if (!self.pendingInstall && !self.followSort && !self.openFolderID && !self.search.text.length) {
         [actions addObject:LGMenuAction(@"整理主屏幕", @"square.grid.3x3", ^{
             [weakSelf runAfterGridMenu:^{ [weakSelf beginArranging]; }];
         })];
@@ -11743,7 +11819,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     }
     NSString *ident = entry.groupID ?: self.openFolderID;
     if (ident && ![ident isEqual:LGHiddenGroup] && self.folderTiles[ident].members.count > 1) {
-        [actions addObject:LGMenuAction(@"文件夹内排序", @"arrow.up.arrow.down", ^{
+        [actions addObject:LGMenuAction(@"整理文件夹", @"square.grid.3x3", ^{
             [weakSelf runAfterGridMenu:^{ [weakSelf sortFolder:ident]; }];
         })];
     }
@@ -11796,6 +11872,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     NSUInteger index = paths.firstObject.item;
     if (index >= items.count) return nil;
     LGEntry *entry = items[index];
+    if (!entry.url && !entry.groupID && entry != self.pendingInstall) return nil;
     if (!self.installDownloader && [self.installIconKey isEqual:LGCustomizationKey(entry)]) return nil;
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:LGCustomizationKey(entry) previewProvider:nil
@@ -12011,6 +12088,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     }];
 }
 - (void)dealloc {
+    [self lgMuteInstallBar:nil];
     [self.installProgressTimer invalidate];
     [self.installDownloader cancel];
     [self.unlockContext invalidate];
@@ -12248,7 +12326,7 @@ static void LGObserveImport(NSProgress *progress) {
     CFTimeInterval start = CACurrentMediaTime();
     __block CFTimeInterval changed = start, missing = 0;
     __block float value = 0;
-    __block BOOL sawBar = NO;
+    __block BOOL sawBar = NO, sourceInstall = NO;
     // Hold no strong reference to the host's progress or any overlay.
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tick) {
         NSProgress *parent = LGImportProgress;
@@ -12261,8 +12339,10 @@ static void LGObserveImport(NSProgress *progress) {
         NSArray<LGGridController *> *grids = LGOverlays.allObjects;
         BOOL visible = NO, hidden = NO;
         for (LGGridController *grid in grids) {
+            if (grid.installProgressTimer) sourceInstall = YES;
             if (!grid.viewIfLoaded.window || !grid.onAppsTab || grid.layoutEditor) continue;
             UIProgressView *bar = [grid lgAppInstallBar];
+            [grid lgMuteInstallBar:(grid.installProgressTimer || !bar.hidden) ? bar : nil];
             if (!bar) continue;
             if (bar.hidden) hidden = YES;
             else if (bar.progress > 0 || grid.importWasHidden) visible = YES;
@@ -12280,9 +12360,9 @@ static void LGObserveImport(NSProgress *progress) {
             if (grid.layoutEditor) continue;
             // Ignore a stale native value until the bar changes or hides.
             grid.importEnded = !running && grid.importSource != nil;
-            BOOL show = running && !grid.installRing && !grid.nativeMode && grid.onAppsTab && grid.viewIfLoaded.window;
+            BOOL show = running && !sourceInstall && !grid.installTarget && !grid.nativeMode && grid.onAppsTab && grid.viewIfLoaded.window;
             [grid lgDisplayImport:show value:value];
-            if (!running && !grid.installRing) grid.needsReturnRefresh = YES;
+            if (!running && !grid.installTarget) grid.needsReturnRefresh = YES;
         }
         if (!running) {
             [tick invalidate];
@@ -12303,11 +12383,38 @@ static void LGInstallImportObserver(void) {
     IMP observer = imp_implementationWithBlock(^(NSProgress *parent, NSProgress *child, int64_t units) {
         original(parent, selector, child, units);
         if (units != 80 || !LGImportRoot(parent.totalUnitCount, child.totalUnitCount, units, parent.completedUnitCount)) return;
-        dispatch_async(dispatch_get_main_queue(), ^{ LGObserveImport(parent); });
+        if (NSThread.isMainThread) LGObserveImport(parent);
+        else dispatch_async(dispatch_get_main_queue(), ^{ LGObserveImport(parent); });
     });
     method_setImplementation(method, observer);
 }
 
+
+static void LGInstallImportIconObserver(void) {
+    Class cls = NSClassFromString(@"LCAppInfo");
+    SEL selector = NSSelectorFromString(@"bundleIdentifier");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!LGNativeMethodMatches(method, NO) ||
+        !LGNativeMethodMatches(class_getInstanceMethod(cls, NSSelectorFromString(@"bundlePath")), NO)) return;
+    id (*original)(id, SEL) = (void *)method_getImplementation(method);
+    IMP observer = imp_implementationWithBlock(^id(id app) {
+        id identifier = original(app, selector);
+        if (!NSThread.isMainThread || !LGImportTimer || ![identifier isKindOfClass:NSString.class]) return identifier;
+        NSString *path = LGGet(app, @"bundlePath");
+        if (![path isKindOfClass:NSString.class] || ![path.pathExtension isEqual:@"app"] ||
+            ![path.stringByDeletingLastPathComponent.lastPathComponent isEqual:@"Payload"]) return identifier;
+        NSURL *bundle = [NSURL fileURLWithPath:path isDirectory:YES].URLByResolvingSymlinksInPath;
+        NSURL *payload = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:@"Payload"];
+        if (![bundle.URLByDeletingLastPathComponent.path isEqual:payload.URLByStandardizingPath.path] &&
+            ![bundle.URLByDeletingLastPathComponent.path isEqual:payload.URLByResolvingSymlinksInPath.path]) return identifier;
+        for (LGGridController *grid in LGOverlays.allObjects) {
+            if (!grid.pendingInstall || grid.installTarget || grid.importIcon) continue;
+            [grid lgCaptureImportBundle:bundle identifier:identifier];
+        }
+        return identifier;
+    });
+    method_setImplementation(method, observer);
+}
 
 // Only the tab bar controller knows a tab change is happening. Polling it means the
 // grid comes back up to one tick late, which reads as a flash of the native list;
@@ -12697,6 +12804,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
         LGInstallNativeCustomizationHooks();
         dispatch_async(dispatch_get_main_queue(), ^{
             LGInstallImportObserver();
+            LGInstallImportIconObserver();
             // Start every launch with a clean log. LGLog appends and only rewrites past
             // 128 KB, so old processes' lines used to pile up and the exported file was
             // mostly history. One session per file is what the export button implies.

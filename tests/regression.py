@@ -4,6 +4,7 @@
 退出码 1 表示有不符合预期的结果，2 表示脚本与源码结构不兼容或编译失败。
 """
 import pathlib
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,7 @@ static BOOL LGSessionHiddenUnlocked;
 typedef NSObject UIButton;
 typedef NSObject UIAccessibilityCustomAction;
 static void LGInteractionFeedback(id view) {}
+static void LGLog(NSString *text) {}
 @interface Visibility : NSObject
 @property BOOL unlockContext, presentedViewController, onAppsTab, nativeMode, draggingCell;
 @property NSUInteger footerTapCount, attempts;
@@ -112,28 +114,16 @@ static void LGInteractionFeedback(id view) {}
 @property(getter=isHidden) BOOL hidden;
 @property (weak) id window;
 @property float progress;
+@property CGFloat alpha;
 @end
 @implementation UIProgressView
 @end
-@interface UILabel : NSObject
-@property BOOL hidden, adjustsFontSizeToFitWidth;
-@property NSInteger textAlignment;
-@property(copy) NSString *text;
-@property(strong) id font;
-@end
-@implementation UILabel
-@end
-#define NSTextAlignmentRight 2
-#define UIFontWeightMedium 0
-@interface UIFont : NSObject
-+ (id)monospacedDigitSystemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
-@end
-@implementation UIFont
-+ (id)monospacedDigitSystemFontOfSize:(CGFloat)size weight:(CGFloat)weight { return nil; }
-@end
 @interface Panel : NSObject
 @property(strong) Panel *installRing;
-@property(strong) UIProgressView *nativeInstallProgressView;
+@property float value;
+@property(weak) UIProgressView *mutedInstallBar;
+@property CGFloat installBarAlpha;
+@property BOOL nativeMode;
 @property(strong) UIProgressView *bar;
 @property BOOL sawNativeInstallProgress;
 @property NSInteger installProgressTicks;
@@ -143,43 +133,46 @@ static void LGInteractionFeedback(id view) {}
 @property BOOL endedObservation;
 @end
 @implementation Panel
-- (UIProgressView *)lgFindNativeInstallProgressView { return self.bar; }
+- (instancetype)initWithFrame:(CGRect)frame { return [super init]; }
+- (UIProgressView *)lgAppInstallBar { return self.bar; }
 - (void)lgStopNativeInstallMonitoring {}
 - (void)showInstallError:(NSString *)message { self.reportedError = YES; }
 - (void)lgEndProgressObservation { self.endedObservation = YES; self.installRing = nil; }
-- (void)setProgress:(float)f {}
-- (void)lgFinishInstallWithRefresh:(BOOL)refresh removeTemp:(BOOL)remove { self.installRing = nil; }
-""" + extract('- (void)lgPollNativeInstallProgress {', '- (void)lgEndProgressObservation {') + r"""
+- (void)setProgress:(float)f { self.value = f; }
+- (void)removeFromSuperview {}
+""" + extract('- (void)lgMuteInstallBar:(UIProgressView *)bar {', '- (void)lgEndProgressObservation {') + r"""
 @end
-@interface LGGridController : NSObject
-@property BOOL onAppsTab, layoutEditor, nativeMode, installRing, importWasHidden, importEnded, needsReturnRefresh;
-@property(strong) UILabel *importLabel;
+@interface LGGridController : Panel
+@property BOOL onAppsTab, layoutEditor, installTarget, importWasHidden, importEnded, needsReturnRefresh, arranging, draggingCell, installProgressTimer;
+@property(strong) LGEntry *pendingInstall;
+@property(strong) id pendingPage, installIconKey, importIcon, importBundleID;
+@property NSInteger importProbe, probes;
 @property NSUInteger subviewsAdded;
 @property float importLastValue;
-@property double importLastChange;
-@property(strong) UIProgressView *importSource, *bar;
+@property double importLastChange, installHeaderUntil;
+@property(strong) UIProgressView *importSource;
 @end
 @implementation LGGridController
+""" + extract("- (BOOL)lgHoldInstallHeader {", "- (CGFloat)lgTopInset {") + r"""
 - (id)window { return self; }
-- (LGGridController *)panel { return self; }
-- (LGGridController *)view { return self; }
-- (void)setNeedsLayout {}
-- (void)addSubview:(id)view { self.subviewsAdded++; }
-- (BOOL)showing { return self.importLabel && !self.importLabel.hidden; }
+- (id)collection { return self; }
+- (void)lgRefreshVisibleUpdates {}
+- (void)lgReadImportMetadata { self.probes++; }
+- (void)lgAddPendingApp:(id)app { self.subviewsAdded++; self.pendingInstall = [LGEntry new]; }
+- (BOOL)showing { return self.installRing != nil && self.pendingInstall != nil; }
+#define LGInstallRing Panel
 - (LGGridController *)viewIfLoaded { return self; }
-- (UIProgressView *)lgAppInstallBar { return self.bar; }
 """ + extract("- (void)lgDisplayImport:(BOOL)show value:(float)value {", "- (void)lgSyncExternalImport") + r"""
 @end
-""" + extract("static NSHashTable<LGGridController *> *LGOverlays;", "// Only the tab bar controller knows") + r"""
+""" + extract("static NSHashTable<LGGridController *> *LGOverlays;", "static void LGInstallImportIconObserver(") + r"""
 #undef CACurrentMediaTime
-static void pump(void) {
-    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
-    [LGImportTimer fire];
-}
-static int failures;
+static int checks, failures;
 static void check(BOOL ok, NSString *name) {
-    printf("%s  %s\n", ok ? "PASS" : "FAIL", name.UTF8String);
-    failures += !ok;
+    checks++;
+    if (!ok) {
+        failures++;
+        fprintf(stderr, "FAIL  %s\n", name.UTF8String);
+    }
 }
 int main(int argc, const char **argv) {
     @autoreleasepool {
@@ -200,42 +193,63 @@ int main(int argc, const char **argv) {
         [LGOverlays addObject:grid];
         NSProgress *otherProgress = [NSProgress discreteProgressWithTotalUnitCount:100];
         [otherProgress addChild:[NSProgress discreteProgressWithTotalUnitCount:100] withPendingUnitCount:20];
-        pump();
+        [LGImportTimer fire];
         check(!LGImportTimer && !grid.showing, @"普通子任务不触发安装");
         NSProgress *installRoot = [NSProgress discreteProgressWithTotalUnitCount:100];
         NSProgress *unzip = [NSProgress discreteProgressWithTotalUnitCount:100];
         [installRoot addChild:unzip withPendingUnitCount:80];
         unzip.completedUnitCount = 50;
-        pump();
-        check(grid.showing && [grid.importLabel.text isEqual:@"正在安装 40%"], @"无原生进度条时解压过半显示 40%");
+        [LGImportTimer fire];
+        check(grid.showing && grid.installRing.value == .4f, @"无原生进度条时解压过半显示 40%");
         grid.bar = [UIProgressView new]; grid.bar.progress = .4;
-        pump();
-        check(grid.showing && grid.subviewsAdded == 1, @"外部安装只创建百分比标签");
-        grid.bar.window = grid; pump();
+        [LGImportTimer fire];
+        check(grid.probes == 1, @"进度跳跃合并读取，同一阶段不重复扫描");
+        grid.bar.window = grid; [LGImportTimer fire];
         check(grid.showing && grid.subviewsAdded == 1, @"LC 安装条挂载后网格不重复绘制");
-        grid.bar = [UIProgressView new]; grid.bar.progress = .4; pump();
-        check(grid.showing && grid.subviewsAdded == 1, @"重建导航栏时复用原百分比标签");
-        grid.installRing = YES;
-        pump();
-        check(!grid.showing, @"应用源 HUD 避免重复进度");
-        grid.installRing = NO;
+        grid.bar = [UIProgressView new]; grid.bar.alpha = 1; grid.bar.progress = .4; [LGImportTimer fire];
+        check(grid.subviewsAdded == 1 && grid.installRing.value == .4f && grid.bar.alpha == 0, @"导航栏重建后仍只显示一个图标圆环");
         grid.onAppsTab = NO;
-        testTime = 1; pump(); testTime = 3; pump();
+        testTime = 3; [LGImportTimer fire];
         grid.onAppsTab = YES;
-        unzip.completedUnitCount = 100; pump();
-        check(grid.showing && [grid.importLabel.text isEqual:@"正在安装 80%"], @"切换标签后恢复到解压完成进度");
+        unzip.completedUnitCount = 100; [LGImportTimer fire];
+        check(grid.showing && grid.installRing.value == .8f, @"切换标签后恢复到解压完成进度");
+        check(grid.importProbe == 5, @"解压完成时触发原生图标读取");
         NSProgress *sign = [NSProgress discreteProgressWithTotalUnitCount:10];
         [installRoot addChild:sign withPendingUnitCount:20];
-        sign.completedUnitCount = 10; pump();
-        check(grid.showing && [grid.importLabel.text isEqual:@"正在安装 100%"], @"真实签名子进度叠加至 100%");
-        testTime = 4; pump();
+        sign.completedUnitCount = 10; [LGImportTimer fire];
+        check(grid.showing && grid.installRing.value == 1, @"真实签名子进度叠加至 100%");
+        check([grid lgHoldInstallHeader], @"签名完成时保持顶部位置");
+        testTime = 4; [LGImportTimer fire];
         check(!grid.showing && !LGImportTimer && grid.needsReturnRefresh, @"完成后停表并请求刷新");
+        testTime = 4.2;
+        check(LGStableGridTop(98,102,YES,[grid lgHoldInstallHeader]) == 98 &&
+              LGStableGridTop(98,45,NO,[grid lgHoldInstallHeader]) == 45, @"工具栏回切不下移，旋转仍适配");
+        testTime = 4.6;
+        check(![grid lgHoldInstallHeader], @"安装结束后恢复导航栏测量");
+        grid.bar.alpha = 0.75;
+        grid.installProgressTimer = YES;
+        grid.installTarget = YES;
+        NSProgress *sourceInstall = [NSProgress discreteProgressWithTotalUnitCount:100];
+        LGObserveImport(sourceInstall);
+        check([grid lgHoldInstallHeader], @"应用源交接 LC 后同样保持顶部位置");
+        check(!grid.showing && grid.bar.alpha == 0 && !grid.bar.hidden && grid.bar.progress == .4f, @"图标安装隐藏顶部线条且保留真实进度");
+        UIProgressView *oldBar = grid.bar;
+        grid.bar = [UIProgressView new]; grid.bar.alpha = 1; grid.bar.progress = .96;
+        [LGImportTimer fire];
+        check(oldBar.alpha == .75 && grid.bar.alpha == 0, @"导航栏重建时还原旧条并隐藏新条");
+        grid.installProgressTimer = NO;
+        grid.installTarget = NO;
+        [LGImportTimer fire];
+        check(!grid.showing && grid.bar.alpha == 0, @"圆环先结束时不补显顶部进度");
+        grid.bar.hidden = YES;
+        [sourceInstall cancel]; [LGImportTimer fire];
+        check(grid.bar.alpha == 1 && !grid.showing, @"宿主隐藏进度后恢复透明度");
         NSProgress *cancel = [NSProgress discreteProgressWithTotalUnitCount:100];
         LGObserveImport(cancel);
-        [cancel cancel]; pump();
+        [cancel cancel]; [LGImportTimer fire];
         check(!LGImportTimer && !grid.showing, @"取消立即收起");
         LGObserveImport(otherProgress);
-        testTime = 125; pump();
+        testTime = 125; [LGImportTimer fire];
         check(!LGImportTimer && !grid.showing, @"进度停滞自动退出");
         testTime = 0;
         check([LGBuildNumber(@{@"buildNumber":NSNull.null, @"buildVersion":@"17"}) isEqual:@"17"], @"构建号为空时回退");
@@ -297,19 +311,36 @@ int main(int argc, const char **argv) {
                 aligned &= fabs(actual.origin.x-target.origin.x)<0.001 && fabs(actual.origin.y-target.origin.y)<0.001 &&
                            fabs(actual.size.width-target.size.width)<0.001 && fabs(actual.size.height-target.size.height)<0.001;
             }
-            check(aligned,@"文件夹收起末帧与主页九宫格尺寸位置一致");
+            check(aligned,[NSString stringWithFormat:@"文件夹收起末帧与主页九宫格对齐（%@ pt）",side]);
         }
         CGRect firstMini = LGFolderMiniFrame(64,0), lastMini = LGFolderMiniFrame(64,8);
         check(CGRectGetMidX(LGFolderMiniFrame(64,4))==32 && CGRectGetMidY(LGFolderMiniFrame(64,4))==32 &&
               firstMini.origin.x==64-CGRectGetMaxX(lastMini) && firstMini.origin.y==64-CGRectGetMaxY(lastMini),
               @"九宫格缩略图对称排列");
-        NSArray *firstNine = @[@1,@2,@3,@4,@5,@6,@7,@8,@9];
-        check([LGFolderPages(firstNine) isEqual:@[firstNine]], @"九个应用不增加空页");
-        check([LGFolderPages([firstNine arrayByAddingObject:@10]) isEqual:@[firstNine,@[@10]]],
-              @"第十个应用在第二页首位");
-        check([LGFolderPages([firstNine arrayByAddingObjectsFromArray:firstNine]) isEqual:@[firstNine,firstNine]],
-              @"整页分组保持原有顺序");
-        check([LGFolderPages(@[]) isEqual:@[@[]]], @"最后一项移出时保留有效分页索引");
+        check(!LGMoveAcrossFolderPage(@[@1],@11,1), @"不存在的成员不能拖动");
+        {
+            BOOL valid = YES;
+            NSMutableArray *members = [NSMutableArray new];
+            for (NSInteger n = 0; n <= 36; n++) {
+                if (n) [members addObject:@(n-1)];
+                NSArray *pages = LGFolderPages(members);
+                if (pages.count != MAX(1, (n+8)/9)) { valid = NO; break; }
+                for (NSUInteger i = 0; i < pages.count; i++) {
+                    NSRange range = NSMakeRange(i*9, MIN(9, members.count-i*9));
+                    valid &= [pages[i] isEqual:[members subarrayWithRange:range]];
+                }
+                for (NSNumber *item in members) for (NSInteger step = -1; step <= 1; step += 2) {
+                    NSInteger dest = item.integerValue / 9 + step;
+                    NSArray *moved = LGMoveAcrossFolderPage(members,item,step);
+                    if (dest < 0 || dest * 9 >= n) { valid &= !moved; continue; }
+                    valid &= moved.count == n && [moved indexOfObject:item] == dest*9 + (step < 0 ? 8 : 0);
+                    NSMutableArray *before = members.mutableCopy, *after = moved.mutableCopy;
+                    [before removeObject:item]; [after removeObject:item];
+                    valid &= [before isEqual:after];
+                }
+            }
+            check(valid, @"0 至 36 个成员分页、跨页落点和其余图标相对顺序");
+        }
         CGRect icon = CGRectMake(29,152,64,64);
         check(CGAffineTransformIsIdentity(LGFolderCollapse(CGRectMake(0,0,300,40),icon)), @"极窄窗口不从大于卡片的图标缩放");
         CGAffineTransform collapse = LGFolderCollapse(card,icon);
@@ -423,6 +454,33 @@ int main(int argc, const char **argv) {
         NSURL *appDirectory = [[[NSURL fileURLWithPath:testFile] URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"Applications"];
         NSURL *appFolder = [appDirectory URLByAppendingPathComponent:@"Sample.app"];
         if (![NSFileManager.defaultManager createDirectoryAtURL:appFolder withIntermediateDirectories:YES attributes:nil error:nil]) return 2;
+        {
+            NSURL *payload = [appDirectory.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Payload"];
+            NSURL *original = [payload URLByAppendingPathComponent:@"Original.app"];
+            NSURL *moved = [appDirectory URLByAppendingPathComponent:@"Renamed.app"];
+            NSFileManager *fm = NSFileManager.defaultManager;
+            if (![fm createDirectoryAtURL:original withIntermediateDirectories:YES attributes:nil error:nil]) return 2;
+            id fileID = nil;
+            [LGImportBundle(@[payload],nil) getResourceValue:&fileID forKey:NSURLFileResourceIdentifierKey error:nil];
+            if (![fm moveItemAtURL:original toURL:moved error:nil]) return 2;
+            NSSet *known = [NSSet setWithObject:@"Sample.app"];
+            NSDate *since = [NSDate dateWithTimeIntervalSinceNow:-3];
+            check([LGNewImportBundle(@[appDirectory],known,since).lastPathComponent isEqual:@"Renamed.app"], @"解压过快未取得文件标识时定位唯一新增应用");
+            check(!LGNewImportBundle(@[appDirectory],[NSSet set],since) && !LGNewImportBundle(@[appDirectory],known,NSDate.distantFuture), @"多个候选或旧目录不误绑定进度");
+            LGEntry *copyApp = [LGEntry new];
+            copyApp.bundleId = @"test.copy";
+            NSDictionary *before = @{@"old":copyApp}, *after = @{@"old":copyApp, @"new":copyApp};
+            check([LGNewInstallKey(copyApp.bundleId,before,after) isEqual:@"new"] &&
+                  !LGNewInstallKey(copyApp.bundleId,before,before) &&
+                  !LGNewInstallKey(copyApp.bundleId,@{},after), @"预览只交给唯一新增副本，取消和多候选不匹配");
+            copyApp.hidden = YES;
+            check(!LGNewInstallKey(copyApp.bundleId,before,after), @"隐藏应用不接收安装预览");
+            check(LGPendingSlot(30,15)==15 && LGPendingSlot(3,NSNotFound)==3 && LGPendingSlot(0,8)==0, @"安装占位保持可见且不超出网格");
+            check(fileID && [LGImportBundle(@[appDirectory],fileID).lastPathComponent isEqual:@"Renamed.app"], @"移动并重命名后仍能定位同一安装包");
+            check(!LGImportBundle(@[appDirectory],nil), @"多份应用没有文件标识时拒绝猜测");
+            [fm removeItemAtURL:moved error:nil];
+            check(!LGImportBundle(@[appDirectory],fileID), @"安装包移除后不会误选其他副本");
+        }
         check(!LGReleaseOnDisk(parsed.firstObject,@[appDirectory]), @"未完成安装时等待宿主");
         NSDictionary *installedInfo = @{@"CFBundleIdentifier":@"org.example.app",@"CFBundleShortVersionString":@"2.0",@"CFBundleVersion":@"12"};
         if (![installedInfo writeToURL:[appFolder URLByAppendingPathComponent:@"Info.plist"] atomically:YES]) return 2;
@@ -440,8 +498,8 @@ int main(int argc, const char **argv) {
             Panel *p = [Panel new]; p.installRing = [Panel new];
             if (mode) { p.bar = [UIProgressView new]; [p lgPollNativeInstallProgress]; }
             if (mode == 1) p.bar.hidden = YES; else p.bar = nil;
-            for (int i=0; i<600 && p.installRing; i++) { testTime += 0.1; [p lgPollNativeInstallProgress]; }
-            check(!p.installRing && p.endedObservation && !p.reportedError && testTime < 10, (@[@"未出现进度条时能退出",@"显示后隐藏能退出",@"显示后移除，600 次轮询内应退出"])[mode]);
+            for (int i=0; i<100 && p.installRing; i++) { testTime += 0.1; [p lgPollNativeInstallProgress]; }
+            check(!p.installRing && p.endedObservation && !p.reportedError && testTime < 10, (@[@"未出现进度条时能退出",@"显示后隐藏能退出",@"进度条移除后按时退出"])[mode]);
         }
         testTime = 0;
         Panel *stalled = [Panel new];
@@ -683,22 +741,14 @@ int main(int argc, const char **argv) {
         NSArray *partial = LGNormalizeSpaces(pages, @[@"A"]);
         NSArray *restored = LGNormalizeSpaces(partial, @[@"A",@"B"]);
         check([pages isEqual:restored], [NSString stringWithFormat:@"短暂漏扫 B 再恢复后应保留第 2 页，实际剩 %lu 页", (unsigned long)restored.count]);
-        for (int count=1000; count<=4000; count*=2) {
-            NSMutableArray *items = [NSMutableArray array];
-            for (int i=0;i<count;i++) {
+        {
+            NSMutableArray *items = [NSMutableArray arrayWithCapacity:4000];
+            for (int i = 0; i < 4000; i++) {
                 LGSourceApp *entry = [LGSourceApp new];
-                entry.bundleId = [NSString stringWithFormat:@"org.example.app.%06d",i];
+                entry.bundleId = @(i).stringValue;
                 [items addObject:entry];
             }
-            NSMutableArray *ms = [NSMutableArray array];
-            for (int run=0;run<5;run++) {
-                double start = CACurrentMediaTime();
-                NSArray *out = LGMergeSources(items);
-                if (out.count != items.count) return 2;
-                [ms addObject:@((CACurrentMediaTime() - start) * 1000)];
-            }
-            [ms sortUsingSelector:@selector(compare:)];
-            printf("BENCH  merge %d median %.2f ms\n",count,[ms[2] doubleValue]);
+            check(LGMergeSources(items).count == items.count, @"大批量合并保留全部不同应用");
         }
         NSURL *launch = LCGuestLaunchURL(@"livecontainer", @"App & Demo.app", @"UUID / 1", YES);
         NSURLComponents *launchComponents = [NSURLComponents componentsWithURL:launch resolvingAgainstBaseURL:NO];
@@ -721,19 +771,7 @@ int main(int argc, const char **argv) {
         NSDictionary *sample = @{@"LCContainers":@[@{@"folderName":@"A"}], @"test":pages};
         if (![sample writeToURL:meta atomically:YES]) return 2;
         check([LCAppContainer(LCAppPlist(meta,NULL)) isEqual:@"A"], @"单容器回退");
-        NSMutableDictionary *large = [NSMutableDictionary new];
-        for (int i=0; i<100; i++) large[@(i).stringValue] = @"Some application metadata";
-        for (int i=0; i<2; i++) {
-            NSURL *info = [NSURL fileURLWithPath:[testFile stringByAppendingString:@".appinfo"]];
-            if (![large writeToURL:info atomically:YES]) return 2;
-            double start = CACurrentMediaTime();
-            for (int j=0;j<1000;j++) @autoreleasepool {
-                NSDictionary *x = i ? LCAppPlist(info,NULL) : [NSDictionary dictionaryWithContentsOfURL:info];
-                NSDictionary *y = i ? LCAppPlist(meta,NULL) : [NSDictionary dictionaryWithContentsOfURL:meta];
-                if (x.count != large.count || y.count != sample.count) return 2;
-            }
-            printf("BENCH  two plist reads %s %.2f us/pair\n",i?"cached":"baseline",(CACurrentMediaTime()-start)*1000);
-        }
+        check([LCAppPlist(meta,NULL) isEqual:sample], @"重复读取保留完整元数据");
         if (![@{@"LCDataUUID":@"B"} writeToURL:meta atomically:YES]) return 2;
         check([LCAppContainer(LCAppPlist(meta,NULL)) isEqual:@"B"], @"替换元数据后缓存失效");
         [NSFileManager.defaultManager removeItemAtURL:meta error:nil];
@@ -835,6 +873,7 @@ int main(int argc, const char **argv) {
             @"重置后保留宿主应用源及原生排序");
         check(LCResetSharedSettings() && LGClearGridFiles(root,root,YES), @"重复清理已删除的文件");
     }
+    printf("%d 项检查，%d 项失败\n", checks, failures);
     return failures ? 1 : 0;
 }
 """
@@ -846,11 +885,13 @@ with tempfile.TemporaryDirectory(prefix="lcplus-check-") as tmp:
                "-framework", "Foundation", "-framework", "QuartzCore", "-framework", "CoreGraphics", str(path), "-I", str(root), str(root / "LCAppMetadata.m"), str(root / "LCAppLaunch.m"), str(root / "Grid/LGSourceManager.m"), "-o", str(binary)]
     if subprocess.run(command).returncode:
         sys.exit(2)
-    import plistlib
     config_path = path.with_suffix(".plist")
-    subprocess.run([str(binary), str(config_path)], check=True)
-    writers = [subprocess.Popen([str(binary), str(config_path), str(i)]) for i in range(4)]
+    run = [str(binary), str(config_path)]
+    result = subprocess.run(run)
+    if result.returncode:
+        sys.exit(result.returncode)
+    writers = [subprocess.Popen([*run, str(i)]) for i in range(4)]
     results = [worker.wait() for worker in writers]
     if any(results) or plistlib.loads(config_path.read_bytes()).get("parallel") != {str(i): 9 for i in range(4)}:
         sys.exit("FAIL  进程并发写入")
-    print("PASS  4 个进程并发写入 40 次")
+    print("通过  4 个进程并发写入 40 次")

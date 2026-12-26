@@ -23,6 +23,39 @@ static NSString *LGReleaseLabel(NSString *version, NSString *build) {
     return build.length ? [NSString stringWithFormat:@"%@ (%@)", version, build] : version;
 }
 
+static UIImage *LGSourceThumbnail(NSData *data, NSInteger pixels) {
+    if (!data.length) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return nil;
+    NSDictionary *options = @{(__bridge id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+                              (__bridge id)kCGImageSourceCreateThumbnailWithTransform:@YES,
+                              (__bridge id)kCGImageSourceThumbnailMaxPixelSize:@(pixels),
+                              (__bridge id)kCGImageSourceShouldCacheImmediately:@YES};
+    CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!thumb) return nil;
+    UIImage *image = [UIImage imageWithCGImage:thumb];
+    CGImageRelease(thumb);
+    return image;
+}
+
+NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^completion)(UIImage *)) {
+    void (^decode)(NSData *) = ^(NSData *data) {
+        UIImage *image = LGSourceThumbnail(data, pixels);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(image); });
+    };
+    if (url.isFileURL) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ decode([NSData dataWithContentsOfURL:url]); });
+        return nil;
+    }
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *res, NSError *err) {
+        NSInteger status = [res isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)res).statusCode : 200;
+        decode(!err && status >= 200 && status < 300 ? data : nil);
+    }];
+    [task resume];
+    return task;
+}
+
 @interface LGSourceDetail ()
 @property(nonatomic, strong) UIStackView *body;
 @property(nonatomic, strong) NSMutableArray<NSURLSessionDataTask *> *tasks;
@@ -37,38 +70,12 @@ static NSString *LGReleaseLabel(NSString *version, NSString *build) {
 - (void)loadImage:(NSURL *)url into:(UIImageView *)view maxPixels:(NSInteger)pixels {
     if (!url) return;
     __weak UIImageView *target = view;
-    void (^decode)(NSData *) = ^(NSData *data) {
-        if (!data.length || !target) return;
-        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-        if (!source) return;
-        NSDictionary *options = @{(__bridge id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
-                                  (__bridge id)kCGImageSourceCreateThumbnailWithTransform:@YES,
-                                  (__bridge id)kCGImageSourceThumbnailMaxPixelSize:@(pixels),
-                                  (__bridge id)kCGImageSourceShouldCacheImmediately:@YES};
-        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
-        CFRelease(source);
-        if (!thumb) return;
-        UIImage *image = [UIImage imageWithCGImage:thumb];
-        CGImageRelease(thumb);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            target.image = image;
-            target.backgroundColor = UIColor.clearColor;
-        });
-    };
-    if (url.isFileURL) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ decode([NSData dataWithContentsOfURL:url]); });
-        return;
-    }
-    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *res, NSError *err) {
-        if (err || !data.length) return;
-        if ([res isKindOfClass:NSHTTPURLResponse.class]) {
-            NSInteger status = ((NSHTTPURLResponse *)res).statusCode;
-            if (status < 200 || status >= 300) return;
-        }
-        decode(data);
-    }];
-    [self.tasks addObject:task];
-    [task resume];
+    NSURLSessionDataTask *task = LGLoadSourceImage(url, pixels, ^(UIImage *image) {
+        if (!image) return;
+        target.image = image;
+        target.backgroundColor = UIColor.clearColor;
+    });
+    if (task) [self.tasks addObject:task];
 }
 
 - (void)addSection:(NSString *)title text:(NSString *)text {
