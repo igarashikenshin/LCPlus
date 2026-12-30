@@ -12,7 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) void (^progressBlock)(int64_t received, int64_t expected);
 @property(nonatomic, copy, nullable) void (^completionBlock)(NSURL * _Nullable fileURL, NSError * _Nullable error);
 - (instancetype)initWithURL:(NSURL *)url destinationURL:(NSURL *)destinationURL;
-- (void)start;
+- (void)startWithGHProxy:(BOOL)enabled;
 - (void)cancel;
 @end
 

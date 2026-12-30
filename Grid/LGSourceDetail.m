@@ -18,7 +18,7 @@ static UIStackView *LGVerticalStack(CGFloat gap) {
     return stack;
 }
 
-static NSString *LGReleaseLabel(NSString *version, NSString *build) {
+NSString *LGReleaseLabel(NSString *version, NSString *build) {
     if (!version.length) return @"未知版本";
     return build.length ? [NSString stringWithFormat:@"%@ (%@)", version, build] : version;
 }
@@ -183,11 +183,11 @@ NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^com
     [self.body addArrangedSubview:header];
     UIStackView *actions = LGVerticalStack(10);
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    BOOL available = self.asNew || !self.installed || self.canUpdate;
+    BOOL available = !self.installed || self.canUpdate;
     UIButtonConfiguration *config = available ? UIButtonConfiguration.filledButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration;
     config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     config.buttonSize = UIButtonConfigurationSizeLarge;
-    config.title = available ? [NSString stringWithFormat:@"%@ %@", self.asNew ? @"安装为新 App" : self.installed ? @"更新至" : @"安装",release.version] : @"已是最新版本";
+    config.title = available ? [NSString stringWithFormat:@"%@ %@", self.installed ? @"更新至" : @"安装",release.version] : @"已是最新版本";
     button.configuration = config;
     button.enabled = available;
     button.accessibilityIdentifier = @"LGSourceDetailInstall";
@@ -206,6 +206,7 @@ NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^com
     NSMutableArray *rows = [NSMutableArray arrayWithObjects:
         [@"来源    " stringByAppendingString:app.sourceName.length ? app.sourceName : @"未知"],
         [@"版本    " stringByAppendingString:LGReleaseLabel(release.version,release.buildVersion)], nil];
+    if (app.categories.count) [rows addObject:[@"分类    " stringByAppendingString:[app.categories componentsJoinedByString:@" · "]]];
     if (release.releaseDate.length) [rows addObject:[@"发布日期    " stringByAppendingString:[release.releaseDate componentsSeparatedByString:@"T"].firstObject]];
     if (release.downloadSize > 0) [rows addObject:[@"下载大小    " stringByAppendingString:[NSByteCountFormatter stringFromByteCount:release.downloadSize countStyle:NSByteCountFormatterCountStyleFile]]];
     if (release.minimumOS.length) [rows addObject:[@"最低系统    iOS " stringByAppendingString:release.minimumOS]];
@@ -214,19 +215,19 @@ NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^com
 }
 
 - (void)confirmInstall {
-    if (self.presentedViewController || (self.installed && !self.canUpdate && !self.asNew)) return;
-    NSString *title = self.asNew ? @"安装为新 App" : self.installed ? @"覆盖更新" : @"安装应用";
+    if (self.presentedViewController || (self.installed && !self.canUpdate)) return;
+    NSString *title = self.installed ? @"覆盖更新" : @"安装应用";
     LGSourceApp *app = self.app;
     NSString *message = [NSString stringWithFormat:@"%@\n版本 %@\n来源 %@", app.name,
                          LGReleaseLabel(app.latestVersion.version, app.latestVersion.buildVersion), app.sourceName];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:self.asNew ? @"安装副本" : self.installed ? @"更新" : @"安装" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        UINavigationController *nav = weakSelf.navigationController;
+    [alert addAction:[UIAlertAction actionWithTitle:self.installed ? @"更新" : @"安装" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        UIViewController *store = weakSelf.tabBarController ?: weakSelf.navigationController;
         void (^install)(LGSourceApp *) = weakSelf.onInstall;
-        if (!nav.presentingViewController || !install) return;
-        [nav.presentingViewController dismissViewControllerAnimated:YES completion:^{ install(app); }];
+        if (!store.presentingViewController || !install) return;
+        [store.presentingViewController dismissViewControllerAnimated:YES completion:^{ install(app); }];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }

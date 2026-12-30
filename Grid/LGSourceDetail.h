@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import "LGSourceManager.h"
 
+FOUNDATION_EXPORT NSString *LGReleaseLabel(NSString *version, NSString *build);
 FOUNDATION_EXPORT NSCache<NSString *, UIImage *> *LGSourceIcons(void);
 
 FOUNDATION_EXPORT UIImage *LGSourceThumbnail(NSData *data, NSInteger pixels);
@@ -15,6 +16,5 @@ FOUNDATION_EXPORT NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger 
 @property(nonatomic, copy) NSString *installedBuild;
 @property(nonatomic) BOOL installed;
 @property(nonatomic) BOOL canUpdate;
-@property(nonatomic) BOOL asNew;
 @property(nonatomic, copy) void (^onInstall)(LGSourceApp *);
 @end

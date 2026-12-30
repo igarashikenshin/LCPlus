@@ -23,6 +23,7 @@ FOUNDATION_EXPORT NSUserDefaults *LGAppGroupDefaults(void);
 @property(nonatomic, copy) NSArray<NSURL *> *phoneScreenshots;
 @property(nonatomic, copy) NSArray<NSURL *> *padScreenshots;
 @property(nonatomic, copy) NSString *sourceName;
+@property(nonatomic, copy) NSArray<NSString *> *categories;
 @property(nonatomic, strong) NSURL *iconURL;
 @property(nonatomic, strong) LGSourceVersion *latestVersion;
 @end
@@ -38,6 +39,7 @@ FOUNDATION_EXPORT NSUserDefaults *LGAppGroupDefaults(void);
 @end
 
 FOUNDATION_EXPORT NSComparisonResult LGCompareVersions(NSString *a, NSString *b);
+FOUNDATION_EXPORT NSURL *LGPackageURL(NSURL *url, BOOL useProxy);
 FOUNDATION_EXPORT NSURL *LGResolveURL(id raw, NSURL *baseURL);
 FOUNDATION_EXPORT NSComparisonResult LGCompareRelease(NSString *a, NSString *buildA, NSString *b, NSString *buildB);
 FOUNDATION_EXPORT NSString *LGBuildNumber(NSDictionary *json);

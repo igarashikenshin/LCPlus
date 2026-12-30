@@ -67,6 +67,23 @@ NSComparisonResult LGCompareVersions(NSString *a, NSString *b) {
     return NSOrderedSame;
 }
 
+// Only proxy public file links. Never forward credentials or signed query strings.
+NSURL *LGPackageURL(NSURL *url, BOOL useProxy) {
+    if (!useProxy || ![url.scheme.lowercaseString isEqual:@"https"] || url.user || url.password ||
+        url.port || url.fragment || (url.query && ![url.query isEqual:@"download=1"] &&
+        ![url.query isEqual:@"raw=true"] && ![url.query isEqual:@"raw=1"])) return url;
+    NSString *host = url.host.lowercaseString;
+    NSArray *path = url.pathComponents;
+    if ([host isEqual:@"github.com"]) {
+        if (path.count < 6) return url;
+        BOOL file = [path[3] isEqual:@"raw"] || [path[3] isEqual:@"blob"];
+        BOOL release = path.count >= 7 && [path[3] isEqual:@"releases"] &&
+            ([path[4] isEqual:@"download"] || ([path[4] isEqual:@"latest"] && [path[5] isEqual:@"download"]));
+        if (!file && !release) return url;
+    } else if (![host isEqual:@"raw.githubusercontent.com"] || path.count < 5) return url;
+    return [NSURL URLWithString:[@"https://ghproxy.net/" stringByAppendingString:url.absoluteString]] ?: url;
+}
+
 NSURL *LGResolveURL(id raw, NSURL *baseURL) {
     if (![raw isKindOfClass:NSString.class] || ![(NSString *)raw length]) return nil;
     NSString *value = [(NSString *)raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -126,6 +143,42 @@ NSDictionary<NSString *, LGSourceApp *> *LGMergeSources(NSArray<LGSourceApp *> *
 static NSString *LGSourceText(id value) {
     return [value isKindOfClass:NSString.class] ?
         [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+}
+
+static NSArray<NSString *> *LGSourceCategories(NSDictionary *app) {
+    static NSDictionary *names;
+    static NSCharacterSet *delimiters, *separators;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        delimiters = [NSCharacterSet characterSetWithCharactersInString:@",，;；"];
+        separators = [NSCharacterSet characterSetWithCharactersInString:@" -_&"];
+        names = @{@"utilities":@"工具", @"tools":@"工具", @"games":@"游戏", @"game":@"游戏",
+            @"social":@"社交", @"socialnetworking":@"社交", @"entertainment":@"娱乐",
+            @"music":@"音乐", @"productivity":@"效率", @"lifestyle":@"生活",
+            @"photoandvideo":@"摄影与录像", @"photovideo":@"摄影与录像", @"education":@"教育",
+            @"developer":@"开发工具", @"developertools":@"开发工具", @"news":@"新闻",
+            @"healthandfitness":@"健康健身", @"books":@"图书", @"other":@"其他"};
+    });
+    if (!app[@"category"] && !app[@"categories"] && !app[@"tags"] && !app[@"tag"]) return @[@"未分类"];
+    NSMutableArray *labels = [NSMutableArray new];
+    NSMutableSet *seen = [NSMutableSet new];
+    for (NSString *field in @[@"category", @"categories", @"tags", @"tag"]) {
+        id raw = app[field];
+        if (!raw) continue;
+        for (id value in [raw isKindOfClass:NSArray.class] ? raw : @[raw]) {
+            id text = [value isKindOfClass:NSDictionary.class] ? (value[@"name"] ?: value[@"title"]) : value;
+            for (NSString *part in [LGSourceText(text) componentsSeparatedByCharactersInSet:delimiters]) {
+                NSString *label = LGSourceText(part);
+                if (!label.length) continue;
+                NSString *key = [[label.lowercaseString componentsSeparatedByCharactersInSet:separators] componentsJoinedByString:@""];
+                label = names[key] ?: label;
+                if ([seen containsObject:label.lowercaseString]) continue;
+                [seen addObject:label.lowercaseString];
+                [labels addObject:label];
+            }
+        }
+    }
+    return labels.count ? labels : @[@"未分类"];
 }
 
 static NSArray<NSURL *> *LGSourceScreenshots(id items, NSURL *baseURL) {
@@ -222,6 +275,7 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
         if (!version) continue;
         LGSourceApp *entry = [LGSourceApp new];
         entry.bundleId = bundleId;
+        entry.categories = LGSourceCategories(app);
         entry.name = [app[@"name"] isKindOfClass:NSString.class] && [app[@"name"] length] ? app[@"name"] : bundleId;
         entry.developerName = [app[@"developerName"] isKindOfClass:NSString.class] ? app[@"developerName"] : @"";
         entry.sourceName = sourceName ?: @"";

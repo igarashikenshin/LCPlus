@@ -34,7 +34,7 @@ static NSArray<NSString *> *LGGridPreferenceKeys(void);
 static NSSet *LGReferencedIcons(NSDictionary *customizations);
 static NSString *LGValidatedSort(NSString *mode);
 static NSString *const LGCustomizations;
-static NSString *const LGAsNew;
+static NSString *const LGUseGHProxy;
 
 @interface UIDocumentPickerViewController (LCModernCompatibility)
 - (instancetype)initForOpeningContentTypes:(NSArray *)types;
@@ -2869,7 +2869,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
     if (section == 0) return [_sidebarStyle isEqual:@"edgeSwipe"]
         ? @"从选定边缘向内滑动，列表会在起滑位置展开。"
         : @"从液态边框向内滑动打开列表。长按半秒拖动冰晶球，松手后自动贴边。";
-    if (section == 1 && LGPreferencesUIAvailable()) return @"安装同包应用时，默认优先覆盖唯一副本。开启后优先安装为新 App。请在 LC 弹窗中确认。";
+    if (section == 1 && LGPreferencesUIAvailable()) return @"默认直连。选择 GHProxy 后，公开的 GitHub 安装包链接会发送到 ghproxy.net，代理失败时自动直连重试一次。其他来源保持直连。";
     if (section == 1) return @"屏蔽仅影响侧边栏，运行中的应用仍可切换。";
     if (section == 2) return @"单开时可在侧边栏为各应用单独设置旋转。隐藏标题栏仅对多任务虚拟窗口生效。";
     if (section == 3) return @"备份包含网格布局、文件夹、屏蔽名单、自定义名称和图标。";
@@ -2936,14 +2936,16 @@ static void LCReleaseModalHostWindowIfUnused(void);
         [sw addTarget:self action:@selector(handleRotateDefaultChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
     } else if (indexPath.section == 1 && indexPath.row == 2) {
-        cell.textLabel.text = @"安装为新 App";
-        cell.imageView.image = [UIImage systemImageNamed:@"plus.square.on.square"];
-        UISwitch *toggle = [UISwitch new];
-        toggle.on = [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew];
-        [toggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
-            [NSUserDefaults.standardUserDefaults setBool:[(UISwitch *)action.sender isOn] forKey:LGAsNew];
+        cell.textLabel.text = @"GitHub 下载";
+        cell.imageView.image = [UIImage systemImageNamed:@"arrow.down.circle"];
+        UISegmentedControl *route = [[UISegmentedControl alloc] initWithItems:@[@"直连", @"GHProxy"]];
+        route.accessibilityLabel = @"GitHub 安装包下载方式";
+        route.selectedSegmentIndex = [NSUserDefaults.standardUserDefaults boolForKey:LGUseGHProxy] ? 1 : 0;
+        [route addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            BOOL enabled = [(UISegmentedControl *)action.sender selectedSegmentIndex] == 1;
+            [NSUserDefaults.standardUserDefaults setBool:enabled forKey:LGUseGHProxy];
         }] forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
+        cell.accessoryView = route;
     } else if (indexPath.section == 1 && indexPath.row == 0) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"侧边栏屏蔽名单";
@@ -5837,7 +5839,7 @@ static NSString *const LGManualPinned = @"LCGridLayout.manualPinned";
 static NSString *const LGManualOrigin = @"LCGridLayout.manualOrigin";
 static NSString *const LGLastAutomatic = @"LCGridLayout.lastAutomaticSort";
 static NSString *const LGFollowSort = @"LCGridLayout.followLCSort";
-static NSString *const LGAsNew = @"LCGridLayout.installAsNew";
+static NSString *const LGUseGHProxy = @"LCGridLayout.useGHProxy";
 static NSString *const LGByDate = @"LCGridLayout.sourceByDate";
 static NSString *const LGFolders = @"LCGridLayout.folders";
 static NSString *const LGHiddenGroup = @"folder:hidden";
@@ -5857,7 +5859,7 @@ static NSArray<NSString *> *LGGridPreferenceKeys(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         keys = @[LGColumns, LGNames, LGCompactTop, LGOrder, LGSpaces, LGIconScale,
-                 LGAppearance, LGCustomizations, LGAllowNativeList, LGFolders, LGAsNew, LGByDate];
+                 LGAppearance, LGCustomizations, LGAllowNativeList, LGFolders, LGUseGHProxy, LGByDate];
     });
     return keys;
 }
@@ -6853,29 +6855,58 @@ static BOOL LGSourceHasUpdateForEntry(LGSourceApp *source, LGEntry *installed) {
     return NO;
 }
 
-// The source manager already sorts by name and bundle ID. Preserve ties within each group.
-static NSArray *LGSourceRows(NSArray<LGSourceApp *> *apps, NSDictionary *installed, NSString *query,
-                             NSUInteger *updates, NSUInteger *installable) {
-    NSMutableArray *rows = [NSMutableArray new], *available = [NSMutableArray new], *current = [NSMutableArray new];
+// The source manager already sorts by name. Build the store sections once per snapshot.
+static NSArray *LGSourceRows(NSArray<LGSourceApp *> *apps, NSDictionary *installed,
+                             NSArray **updates, NSDictionary **categories) {
+    NSMutableArray *newer = [NSMutableArray new], *available = [NSMutableArray new], *current = [NSMutableArray new];
     for (LGSourceApp *app in apps) {
-        if (query.length && ![app.name.lowercaseString containsString:query] &&
-            ![app.bundleId.lowercaseString containsString:query] &&
-            ![app.developerName.lowercaseString containsString:query]) continue;
         LGEntry *entry = installed[app.bundleId];
         if (!entry) [available addObject:app];
-        else if (LGSourceHasUpdateForEntry(app, entry)) [rows addObject:app];
+        else if (LGSourceHasUpdateForEntry(app, entry)) [newer addObject:app];
         else [current addObject:app];
     }
-    *updates = rows.count;
-    *installable = available.count;
-    [rows addObjectsFromArray:available];
-    [rows addObjectsFromArray:current];
+    *updates = [newer copy];
+    [newer addObjectsFromArray:available];
+    [newer addObjectsFromArray:current];
+    NSArray *rows = newer;
+    NSMutableDictionary *groups = [NSMutableDictionary new], *names = [NSMutableDictionary new];
+    for (LGSourceApp *app in rows) {
+        for (NSString *label in app.categories) {
+            NSString *key = label.lowercaseString;
+            NSString *name = names[key];
+            if (!name) {
+                names[key] = name = label;
+                groups[name] = [NSMutableArray new];
+            }
+            [groups[name] addObject:app];
+        }
+    }
+    *categories = groups;
     return rows;
 }
 
+static BOOL LGStoreReleaseMatches(LGSourceApp *shown, LGSourceApp *current) {
+    LGSourceVersion *a = shown.latestVersion, *b = current.latestVersion;
+    return [a.downloadURL isEqual:b.downloadURL] &&
+        LGCompareRelease(a.version, a.buildVersion, b.version, b.buildVersion) == NSOrderedSame;
+}
+
+static NSArray *LGSearchApps(NSArray *apps, NSString *query) {
+    if (!query.length) return apps;
+    return [apps filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(LGSourceApp *app, NSDictionary *bindings) {
+        if ([app.name localizedCaseInsensitiveContainsString:query] ||
+            [app.bundleId localizedCaseInsensitiveContainsString:query] ||
+            [app.developerName localizedCaseInsensitiveContainsString:query] ||
+            [app.sourceName localizedCaseInsensitiveContainsString:query]) return YES;
+        for (NSString *tag in app.categories)
+            if ([tag localizedCaseInsensitiveContainsString:query]) return YES;
+        return NO;
+    }]];
+}
+
 // A bundle ID alone cannot identify one of several installed copies.
-static NSString *LGInstallIconKey(NSString *bundle, NSArray<LGEntry *> *entries, LGEntry *selected, BOOL asNew) {
-    if (asNew || !bundle.length) return nil;
+static NSString *LGInstallIconKey(NSString *bundle, NSArray<LGEntry *> *entries, LGEntry *selected) {
+    if (!bundle.length) return nil;
     NSString *key = nil;
     for (LGEntry *entry in entries) {
         if (![entry.bundleId isEqual:bundle]) continue;
@@ -7525,27 +7556,116 @@ static UIView *LGRunningLight(CGFloat size) {
 }
 
 
-#pragma mark - 应用源与更新列表
+#pragma mark - 应用商店
 
+typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates };
 
-@interface LGUpdateListController : UITableViewController <UISearchResultsUpdating>
+@interface LGStoreController : UITabBarController
 @property(nonatomic, copy) void (^onInstall)(LGSourceApp *app);
-@property(nonatomic, copy) NSArray<LGSourceApp *> *filteredApps;
 @property(nonatomic, copy) NSDictionary<NSString *, LGEntry *> *installedByBundleId;
+@property(nonatomic, copy) NSArray *catalog, *updates, *categoryNames;
+@property(nonatomic, copy) NSDictionary *groups;
 - (void)updateInstalledFromEntries:(NSArray<LGEntry *> *)entries;
+- (void)refreshSources:(id)sender;
 @end
 
-@implementation LGUpdateListController {
-    NSUInteger _updates, _installable;
-    NSMutableSet<NSURL *> *_iconRequests;
+@interface LGStoreList : UITableViewController <UISearchResultsUpdating>
+@property(nonatomic) LGStorePage page;
+@property(nonatomic, copy) NSString *categoryName;
+@property(nonatomic, copy) NSArray<LGSourceApp *> *filteredApps;
+- (void)applyFilter;
+@end
+
+@implementation LGStoreController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    NSArray *titles = @[@"探索", @"分类", @"更新"];
+    NSArray *symbols = @[@"safari", @"square.grid.2x2", @"arrow.down.circle"];
+    NSMutableArray *tabs = [NSMutableArray new];
+    for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+        LGStoreList *list = [[LGStoreList alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        list.page = i;
+        list.title = titles[i];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];
+        nav.navigationBar.prefersLargeTitles = YES;
+        nav.tabBarItem = [[UITabBarItem alloc] initWithTitle:titles[i] image:[UIImage systemImageNamed:symbols[i]] tag:i];
+        [tabs addObject:nav];
+    }
+    self.viewControllers = tabs;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sourcesDidUpdate:) name:LGSourceManagerDidUpdateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hiddenVisibilityChanged:) name:LGHiddenVisibilityChanged object:nil];
+    [self refreshSources:nil];
 }
+
+- (void)updateInstalledFromEntries:(NSArray<LGEntry *> *)entries {
+    NSMutableDictionary<NSString *, LGEntry *> *map = [NSMutableDictionary dictionary];
+    for (LGEntry *entry in entries) {
+        if (entry.hidden && !LGSessionHiddenUnlocked) continue;
+        if (![entry.bundleId isKindOfClass:NSString.class] || !entry.bundleId.length) continue;
+        LGEntry *existing = map[entry.bundleId];
+        if (!existing || LGCompareRelease(entry.version, entry.buildVersion, existing.version, existing.buildVersion) == NSOrderedDescending) {
+            map[entry.bundleId] = entry;
+        }
+    }
+    self.installedByBundleId = map;
+}
+
+- (void)refreshSources:(id)sender {
+    if (sender || !self.installedByBundleId) [self updateInstalledFromEntries:LGReadApps(LGSessionHiddenUnlocked)];
+    [LGSourceManager.shared refresh];
+    if (LGSourceManager.shared.loading) [self sourcesDidUpdate:nil];
+}
+
+- (void)hiddenVisibilityChanged:(NSNotification *)notification {
+    [self updateInstalledFromEntries:LGReadApps(LGSessionHiddenUnlocked)];
+    [self sourcesDidUpdate:nil];
+}
+
+- (void)sourcesDidUpdate:(NSNotification *)notification {
+    NSArray *updates;
+    NSDictionary *groups;
+    self.catalog = LGSourceRows(LGSourceManager.shared.apps, self.installedByBundleId, &updates, &groups);
+    self.updates = updates;
+    self.groups = groups;
+    self.categoryNames = [groups.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    self.viewControllers[LGUpdates].tabBarItem.badgeValue = updates.count ? @(updates.count).stringValue : nil;
+    for (UINavigationController *nav in self.viewControllers) {
+        if ([nav.topViewController isKindOfClass:LGSourceDetail.class]) {
+            LGSourceDetail *detail = (LGSourceDetail *)nav.topViewController;
+            NSString *bundle = detail.app.bundleId;
+            LGEntry *installed = self.installedByBundleId[bundle];
+            if (!LGStoreReleaseMatches(detail.app, LGSourceManager.shared.appsByBundle[bundle]) ||
+                detail.installed != (installed != nil) ||
+                (installed && LGCompareRelease(detail.installedVersion, detail.installedBuild,
+                    installed.version, installed.buildVersion) != NSOrderedSame)) {
+                if (detail.presentedViewController) [detail dismissViewControllerAnimated:NO completion:nil];
+                [nav popViewControllerAnimated:NO];
+            }
+        }
+        for (LGStoreList *list in nav.viewControllers) {
+            if (![list isKindOfClass:LGStoreList.class] || !list.isViewLoaded) continue;
+            list.navigationItem.rightBarButtonItem.enabled = !LGSourceManager.shared.loading;
+            if (!LGSourceManager.shared.loading) [list.refreshControl endRefreshing];
+            if (nav == self.selectedViewController && list == nav.topViewController) [list applyFilter];
+        }
+    }
+}
+@end
+
+@implementation LGStoreList {
+    NSMutableSet<NSURL *> *_iconRequests;
+    NSArray<NSString *> *_labels;
+}
+
+- (LGStoreController *)store { return (LGStoreController *)self.tabBarController; }
 
 - (void)loadIcon:(NSURL *)url {
     if (!url || [_iconRequests containsObject:url]) return;
     [_iconRequests addObject:url];
     __weak typeof(self) weakSelf = self;
     LGLoadSourceImage(url, 240, ^(UIImage *image) {
-        LGUpdateListController *list = weakSelf;
+        LGStoreList *list = weakSelf;
         if (!list) return;
         [list->_iconRequests removeObject:url];
         if (!image) return;
@@ -7562,7 +7682,6 @@ static UIView *LGRunningLight(CGFloat size) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"应用源与更新";
     self.definesPresentationContext = YES;
     _iconRequests = [NSMutableSet new];
     self.tableView.estimatedRowHeight = 78;
@@ -7571,22 +7690,23 @@ static UIView *LGRunningLight(CGFloat size) {
     UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
     search.searchResultsUpdater = self;
     search.obscuresBackgroundDuringPresentation = NO;
-    search.searchBar.placeholder = @"搜索来源应用";
+    search.searchBar.placeholder = self.page == LGCategories ? @"搜索分类" : @"搜索 App、开发者或标签";
     self.navigationItem.searchController = search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeTapped)];
+    if (!self.categoryName) self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeTapped)];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshSources:)];
-    [self configureSourceSort];
     self.refreshControl = [UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(refreshSources:) forControlEvents:UIControlEventValueChanged];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesDidUpdate:) name:LGSourceManagerDidUpdateNotification object:nil];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hiddenVisibilityChanged:) name:LGHiddenVisibilityChanged object:nil];
-    [self refreshSources:nil];
 }
 
-- (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.navigationItem.rightBarButtonItem.enabled = !LGSourceManager.shared.loading;
+    if (self.page != LGCategories) [self configureSourceSort];
+    [self applyFilter];
 }
+
+- (void)refreshSources:(id)sender { [self.store refreshSources:sender]; }
 
 - (void)closeTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
@@ -7597,7 +7717,7 @@ static UIView *LGRunningLight(CGFloat size) {
     __weak typeof(self) weakSelf = self;
     NSMutableArray *items = [NSMutableArray new];
     for (NSInteger i = 0; i < 2; i++) {
-        UIAction *action = [UIAction actionWithTitle:i ? @"更新日期（最新优先）" : @"默认（可更新优先）"
+        UIAction *action = [UIAction actionWithTitle:i ? @"更新日期（最新优先）" : (self.page == LGUpdates ? @"名称" : @"默认（可更新优先）")
             image:nil identifier:nil handler:^(UIAction *sender) {
                 [NSUserDefaults.standardUserDefaults setBool:i forKey:LGByDate];
                 [weakSelf configureSourceSort];
@@ -7614,63 +7734,36 @@ static UIView *LGRunningLight(CGFloat size) {
     self.navigationItem.rightBarButtonItems = @[self.navigationItem.rightBarButtonItem, sort];
 }
 
-- (void)refreshSources:(id)sender {
-    if (sender || !self.installedByBundleId) [self reloadInstalled];
-    self.navigationItem.rightBarButtonItem.enabled = NO;
-    [LGSourceManager.shared refresh];
-    if (LGSourceManager.shared.loading) [self applyFilter];
-}
-
-- (void)hiddenVisibilityChanged:(NSNotification *)notification {
-    [self reloadInstalled];
-    [self applyFilter];
-    if (!LGSessionHiddenUnlocked && [self.navigationController.topViewController isKindOfClass:LGSourceDetail.class]) {
-        LGSourceDetail *detail = (LGSourceDetail *)self.navigationController.topViewController;
-        if (detail.installed && !self.installedByBundleId[detail.app.bundleId])
-            [self.navigationController popToViewController:self animated:NO];
-    }
-}
-
-- (void)reloadInstalled {
-    [self updateInstalledFromEntries:LGReadApps(LGSessionHiddenUnlocked)];
-}
-
-- (void)updateInstalledFromEntries:(NSArray<LGEntry *> *)entries {
-    NSMutableDictionary<NSString *, LGEntry *> *map = [NSMutableDictionary dictionary];
-    for (LGEntry *entry in entries) {
-        if (entry.hidden && !LGSessionHiddenUnlocked) continue;
-        if (![entry.bundleId isKindOfClass:NSString.class] || !entry.bundleId.length) continue;
-        LGEntry *existing = map[entry.bundleId];
-        if (!existing || LGCompareRelease(entry.version, entry.buildVersion, existing.version, existing.buildVersion) == NSOrderedDescending) {
-            map[entry.bundleId] = entry;
-        }
-    }
-    self.installedByBundleId = map;
-}
-
 - (void)applyFilter {
-    NSString *text = self.navigationItem.searchController.searchBar.text;
-    NSString *query = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
-    self.filteredApps = LGSourceRows(LGSourceManager.shared.apps, self.installedByBundleId, query, &_updates, &_installable);
-    if ([NSUserDefaults.standardUserDefaults boolForKey:LGByDate]) self.filteredApps = LGNewestFirst(self.filteredApps);
-    if (self.filteredApps.count == 0) {
+    LGStoreController *store = self.store;
+    if (!store) return;
+    NSString *query = [self.navigationItem.searchController.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSUInteger count;
+    if (self.page == LGCategories) {
+        _labels = query.length ? [store.categoryNames filteredArrayUsingPredicate:
+            [NSPredicate predicateWithFormat:@"SELF CONTAINS[cd] %@", query]] : store.categoryNames;
+        count = _labels.count;
+    } else {
+        NSArray *items = self.categoryName ? store.groups[self.categoryName] :
+            (self.page == LGUpdates ? store.updates : store.catalog);
+        items = LGSearchApps(items, query);
+        self.filteredApps = [NSUserDefaults.standardUserDefaults boolForKey:LGByDate] ? LGNewestFirst(items) : items;
+        count = self.filteredApps.count;
+    }
+    LGSourceManager *manager = LGSourceManager.shared;
+    if (!count) {
         UILabel *empty = [UILabel new];
-        LGSourceManager *manager = [LGSourceManager shared];
-        empty.text = manager.loading ? @"正在读取应用源…" : (manager.hasConfiguredSources ? @"没有可显示的来源应用" : @"尚未配置应用源");
+        empty.text = manager.loading ? @"正在读取应用源…" :
+            !manager.hasConfiguredSources ? @"尚未配置应用源" :
+            query.length ? @"没有匹配结果" :
+            manager.errors.count ? @"部分来源读取失败，请下拉重试" :
+            self.page == LGUpdates ? @"暂无可用更新" : @"暂无应用";
         empty.textColor = UIColor.secondaryLabelColor;
         empty.textAlignment = NSTextAlignmentCenter;
         empty.numberOfLines = 0;
         self.tableView.backgroundView = empty;
-    } else {
-        self.tableView.backgroundView = nil;
-    }
+    } else self.tableView.backgroundView = nil;
     [self.tableView reloadData];
-}
-
-- (void)sourcesDidUpdate:(NSNotification *)notification {
-    self.navigationItem.rightBarButtonItem.enabled = YES;
-    [self.refreshControl endRefreshing];
-    [self applyFilter];
 }
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
@@ -7678,74 +7771,115 @@ static UIView *LGRunningLight(CGFloat size) {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return (NSInteger)self.filteredApps.count;
+    return self.page == LGCategories ? _labels.count : self.filteredApps.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (self.filteredApps.count == 0) return nil;
-    return [NSString stringWithFormat:@"可更新 %lu · 可安装 %lu · 共 %lu 个来源应用",
-            (unsigned long)_updates, (unsigned long)_installable, (unsigned long)self.filteredApps.count];
+    if (self.page == LGCategories) return _labels.count ? @"按标签浏览" : nil;
+    if (!self.filteredApps.count) return nil;
+    return [NSString stringWithFormat:self.page == LGUpdates ? @"%lu 个可用更新" : @"%lu 个 App", (unsigned long)self.filteredApps.count];
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    LGSourceManager *manager = [LGSourceManager shared];
-    if (manager.errors.count) return [manager.errors componentsJoinedByString:@"\n"];
-    if (!manager.hasConfiguredSources) return @"请先在 LiveContainer 的 Sources 页面添加 AltStore / SideStore 源，然后回来刷新。";
-    return @"轻点应用查看详情，再选择安装或更新。下载进度显示在网格内。";
+    return [LGSourceManager.shared.errors componentsJoinedByString:@"\n"];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.page == LGCategories) {
+        if ((NSUInteger)indexPath.row >= _labels.count) return [UITableViewCell new];
+        NSString *label = _labels[indexPath.row];
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"UpdateCell" forIndexPath:indexPath];
+        UIListContentConfiguration *content = UIListContentConfiguration.valueCellConfiguration;
+        content.text = label;
+        content.secondaryText = @([self.store.groups[label] count]).stringValue;
+        static NSDictionary *icons;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            icons = @{@"工具":@"wrench.and.screwdriver.fill", @"游戏":@"gamecontroller.fill",
+                @"音乐":@"music.note", @"娱乐":@"play.tv.fill", @"社交":@"bubble.left.and.bubble.right.fill",
+                @"摄影与录像":@"camera.fill", @"开发工具":@"chevron.left.forwardslash.chevron.right",
+                @"效率":@"checklist", @"教育":@"graduationcap.fill", @"图书":@"book.fill",
+                @"新闻":@"newspaper.fill", @"生活":@"leaf.fill", @"健康健身":@"heart.fill",
+                @"未分类":@"square.grid.2x2.fill"};
+        });
+        content.image = [UIImage systemImageNamed:icons[label] ?: @"tag.fill"];
+        content.imageProperties.reservedLayoutSize = CGSizeMake(28, 28);
+        content.imageProperties.tintColor = self.view.tintColor;
+        cell.contentConfiguration = content;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
     if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.filteredApps.count) {
         return [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     }
     LGSourceApp *app = self.filteredApps[indexPath.row];
-    LGEntry *installed = self.installedByBundleId[app.bundleId];
+    LGEntry *installed = self.store.installedByBundleId[app.bundleId];
     BOOL canUpdate = LGSourceHasUpdateForEntry(app, installed);
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"UpdateCell" forIndexPath:indexPath];
     UIListContentConfiguration *content = UIListContentConfiguration.subtitleCellConfiguration;
     content.text = app.name;
-    content.secondaryTextProperties.numberOfLines = 2;
+    content.secondaryTextProperties.numberOfLines = self.page == LGUpdates ? 4 : 2;
     content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
-    if (canUpdate) {
-        content.secondaryText = [NSString stringWithFormat:@"已安装 %@ → 可更新 %@ · %@", installed.version.length ? installed.version : @"未知版本", app.latestVersion.version, app.sourceName];
-    } else if (!installed) {
-        content.secondaryText = [NSString stringWithFormat:@"未安装 · %@ · %@", app.latestVersion.version, app.sourceName];
-    } else {
-        content.secondaryText = [NSString stringWithFormat:@"已安装 %@（最新）· %@", installed.version.length ? installed.version : @"未知版本", app.sourceName];
+    LGSourceVersion *release = app.latestVersion;
+    NSString *line = canUpdate ? [NSString stringWithFormat:@"%@ → %@", LGReleaseLabel(installed.version, installed.buildVersion),
+        LGReleaseLabel(release.version, release.buildVersion)] : (app.subtitle.length ? app.subtitle : [app.categories componentsJoinedByString:@" · "]);
+    NSString *meta = canUpdate ? app.sourceName : [NSString stringWithFormat:@"%@ · %@", app.sourceName, release.version];
+    if (release.published && (self.page == LGUpdates || [NSUserDefaults.standardUserDefaults boolForKey:LGByDate])) {
+        NSString *date = [NSDateFormatter localizedStringFromDate:release.published dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterNoStyle];
+        meta = [NSString stringWithFormat:@"%@ · %@", meta, date];
     }
-    if ([NSUserDefaults.standardUserDefaults boolForKey:LGByDate] && app.latestVersion.published) {
-        NSString *date = [NSDateFormatter localizedStringFromDate:app.latestVersion.published dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterNoStyle];
-        content.secondaryText = [NSString stringWithFormat:@"%@ · %@", date, content.secondaryText];
-    }
+    content.secondaryText = [NSString stringWithFormat:@"%@\n%@", line, meta];
+    if (self.page == LGUpdates && release.releaseNotes.length)
+        content.secondaryText = [content.secondaryText stringByAppendingFormat:@"\n%@", release.releaseNotes];
+    UILabel *action = (UILabel *)cell.accessoryView ?: [UILabel new];
+    action.text = canUpdate ? @"更新" : installed ? @"已安装" : @"获取";
+    action.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    action.textColor = installed && !canUpdate ? UIColor.secondaryLabelColor : UIColor.systemBlueColor;
+    action.backgroundColor = UIColor.tertiarySystemFillColor;
+    action.textAlignment = NSTextAlignmentCenter;
+    [action sizeToFit];
+    action.frame = CGRectMake(0, 0, action.bounds.size.width + 24, action.bounds.size.height + 10);
+    action.layer.cornerRadius = action.bounds.size.height / 2;
+    action.clipsToBounds = YES;
+    cell.accessoryView = action;
     UIImage *image = app.iconURL ? [LGSourceIcons() objectForKey:app.iconURL.absoluteString] : nil;
     content.image = image ?: [UIImage systemImageNamed:@"app.fill"];
-    content.imageProperties.maximumSize = CGSizeMake(44, 44);
-    content.imageProperties.reservedLayoutSize = CGSizeMake(44, 44);
-    content.imageProperties.cornerRadius = 10;
+    content.imageProperties.maximumSize = CGSizeMake(56, 56);
+    content.imageProperties.reservedLayoutSize = CGSizeMake(56, 56);
+    content.imageProperties.cornerRadius = 13;
     cell.contentConfiguration = content;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     if (!image) [self loadIcon:app.iconURL];
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (self.page == LGCategories) {
+        if (indexPath.row >= (NSInteger)_labels.count) return;
+        LGStoreList *list = [[LGStoreList alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        list.categoryName = _labels[indexPath.row];
+        list.title = list.categoryName;
+        [self.navigationItem.searchController.searchBar resignFirstResponder];
+        [self.navigationController pushViewController:list animated:YES];
+        return;
+    }
     if (indexPath.row >= (NSInteger)self.filteredApps.count) return;
     [self showDetailsForApp:self.filteredApps[indexPath.row]];
 }
 
 - (void)showDetailsForApp:(LGSourceApp *)app {
     if (self.navigationController.topViewController != self || !app) return;
+    app = LGSourceManager.shared.appsByBundle[app.bundleId];
+    if (!app) { [self applyFilter]; return; }
     [self.navigationItem.searchController.searchBar resignFirstResponder];
-    LGEntry *installed = self.installedByBundleId[app.bundleId];
+    LGEntry *installed = self.store.installedByBundleId[app.bundleId];
     LGSourceDetail *detail = [LGSourceDetail new];
     detail.app = app;
     detail.installed = installed != nil;
     detail.installedVersion = installed.version;
     detail.installedBuild = installed.buildVersion;
-    detail.asNew = installed && [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew];
     detail.canUpdate = LGSourceHasUpdateForEntry(app, installed);
-    detail.onInstall = self.onInstall;
+    detail.onInstall = self.store.onInstall;
     detail.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     [self.navigationController pushViewController:detail animated:YES];
 }
@@ -9072,7 +9206,7 @@ static void LGObserveImport(NSProgress *progress);
 - (void)openSourceList {
     if (self.presentedViewController) return;
     if (self.installRing || self.arranging) return;
-    LGUpdateListController *controller = [[LGUpdateListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    LGStoreController *controller = [LGStoreController new];
     if (self.scanOrder && !self.needsReturnRefresh) [controller updateInstalledFromEntries:self.scanOrder];
     controller.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     __weak typeof(self) weakSelf = self;
@@ -9080,9 +9214,8 @@ static void LGObserveImport(NSProgress *progress);
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf) [strongSelf lgInstallSourceApp:app entry:nil];
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:controller];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    [self presentViewController:nav animated:YES completion:nil];
+    controller.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:controller animated:YES completion:nil];
 }
 
 - (void)lgAddPendingApp:(LGSourceApp *)app {
@@ -9140,7 +9273,7 @@ static void LGObserveImport(NSProgress *progress);
     self.installTarget = app;
     self.installTempURL = destinationURL;
 
-    self.installIconKey = LGInstallIconKey(app.bundleId, self.entries, entry, [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew]);
+    self.installIconKey = LGInstallIconKey(app.bundleId, self.entries, entry);
     self.installRing = [[LGInstallRing alloc] initWithFrame:CGRectZero];
     if (!self.installIconKey && entry.hidden) self.installIconKey = LGCustomizationKey(entry);
     if (!self.installIconKey) {
@@ -9182,7 +9315,7 @@ static void LGObserveImport(NSProgress *progress);
         if (!strongSelf) return;
         [strongSelf lgDownloadFinishedWithFileURL:fileURL error:error];
     };
-    [downloader start];
+    [downloader startWithGHProxy:[NSUserDefaults.standardUserDefaults boolForKey:LGUseGHProxy]];
 }
 
 - (void)lgPlaceRingOn:(UIView *)icon {
@@ -9360,7 +9493,7 @@ static void LGObserveImport(NSProgress *progress);
         for (LGEntry *entry in self.scanOrder)
             if (entry.hidden && [entry.bundleId isEqual:identifier]) return NO;
     }
-    NSString *key = self.installTarget ? nil : LGInstallIconKey(identifier, self.entries, nil, [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew]);
+    NSString *key = self.installTarget ? nil : LGInstallIconKey(identifier, self.entries, nil);
     if (!key) return YES;
     self.installIconKey = key;
     self.pendingInstall = nil;
@@ -11960,7 +12093,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     [actions addObject:LGMenuAction(self.hasNativeGrid ? @"LCPlus 应用设置" : @"应用设置", @"gearshape", ^{ [weakSelf lgOpenAppSettingsForEntry:entry]; })];
     LGSourceApp *update = self.updatesByEntryKey[LGCustomizationKey(entry)];
     if (update && !self.installRing) {
-        NSString *title = [NSString stringWithFormat:[NSUserDefaults.standardUserDefaults boolForKey:LGAsNew] ? @"安装为新 App %@" : @"更新到 %@", update.latestVersion.version];
+        NSString *title = [NSString stringWithFormat:@"更新到 %@", update.latestVersion.version];
         [actions addObject:LGMenuAction(title, @"arrow.down.circle", ^{
             [weakSelf runAfterGridMenu:^{ [weakSelf lgInstallSourceApp:update entry:entry]; }];
         })];
@@ -12932,35 +13065,9 @@ static void LGTick(void) {
 - (void)lg_earlyViewDidLayoutSubviews;
 @end
 
-// LC resolves the IPA and performs any required authentication before presenting this alert.
-// Use UIKit's default action, leaving confirmation and file replacement entirely to LC.
-static void LGPreferInstallAction(UIAlertController *alert) {
-    if (alert.preferredStyle != UIAlertControllerStyleAlert || alert.actions.count < 3) return;
-    NSBundle *host = LGGet(NSUserDefaults.class, @"lcMainBundle") ?: NSBundle.mainBundle;
-    if (![alert.title isEqual:[host localizedStringForKey:@"lc.appList.installation" value:nil table:nil]] ||
-        ![alert.message isEqual:[host localizedStringForKey:@"lc.appList.installReplaceTip" value:nil table:nil]]) return;
-    NSString *newTitle = [host localizedStringForKey:@"lc.appList.installAsNew" value:nil table:nil];
-    UIAlertAction *create = nil, *replace = nil;
-    NSUInteger replacements = 0, cancels = 0;
-    for (UIAlertAction *action in alert.actions) {
-        if (action.style == UIAlertActionStyleCancel) cancels++;
-        else if (action.style == UIAlertActionStyleDestructive && [action.title.pathExtension isEqual:@"app"]) {
-            replacements++;
-            replace = action;
-        } else if (!create && action.style == UIAlertActionStyleDefault && [action.title isEqual:newTitle]) create = action;
-        else return;
-    }
-    if (cancels != 1 || !create || !replacements) return;
-    BOOL asNew = [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew];
-    if (!asNew && replacements != 1) return;
-    UIAlertAction *choice = asNew ? create : replace;
-    if (choice.enabled) alert.preferredAction = choice;
-}
-
 @implementation UIViewController (LCGridEarlyMount)
 - (void)lg_earlyViewWillAppear:(BOOL)animated {
     [self lg_earlyViewWillAppear:animated];   // original IMP after the exchange
-    if ([self isKindOfClass:UIAlertController.class]) LGPreferInstallAction((UIAlertController *)self);
     if (!LGForcingLayout && LGIsAppListHost(self)) LGMountOverlay(self);
 }
 - (void)lg_earlyViewDidLayoutSubviews {
@@ -13383,7 +13490,7 @@ static void LGResetGridDefaults(NSUserDefaults *defaults, BOOL reset) {
     [defaults removeObjectForKey:LGTitleX];
     [defaults removeObjectForKey:LGTitleFont];
     if (!reset) return;
-    for (NSString *key in @[LGNative, LGFollowSort, LGManualPinned, LGManualOrigin, LGLastAutomatic])
+    for (NSString *key in @[LGNative, LGFollowSort, LGManualPinned, LGManualOrigin, LGLastAutomatic, @"LCGridLayout.installAsNew"])
         [defaults removeObjectForKey:key];
     for (NSString *key in LGGridPreferenceKeys()) [defaults removeObjectForKey:key];
 }

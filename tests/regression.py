@@ -403,6 +403,22 @@ int main(int argc, const char **argv) {
         check(LCShowInSidebar(NO,YES,YES) && !LCShowInSidebar(NO,YES,NO) &&
               LCShowInSidebar(NO,NO,NO), @"手动屏蔽应用运行时可见，未运行时继续屏蔽");
         NSURL *base = [NSURL URLWithString:@"https://example.org/source/apps.json"];
+        for (NSString *link in @[@"https://github.com/org/repo/releases/download/v1/App%20Test.ipa",
+                                  @"https://github.com/org/repo/releases/latest/download/A.tipa",
+                                  @"https://raw.githubusercontent.com/org/repo/main/A.ipa",
+                                  @"https://github.com/org/repo/raw/main/A.ipa?download=1"]) {
+            NSURL *url = [NSURL URLWithString:link];
+            NSURL *proxy = LGPackageURL(url,YES);
+            check([LGPackageURL(url,NO) isEqual:url] && [proxy.absoluteString isEqual:[@"https://ghproxy.net/" stringByAppendingString:link]]
+                && [LGPackageURL(proxy,YES) isEqual:proxy], @"GitHub 安装包仅按需代理一次，保留路径编码");
+        }
+        for (NSString *link in @[@"https://github.com.example.org/o/r/releases/download/v/a.ipa",
+            @"https://user:pass@github.com/o/r/releases/download/v/a.ipa", @"https://github.com/o/r/releases/download/v/a.ipa?token=private",
+            @"https://github.com/o/r/issues/1", @"https://example.org/app.ipa", @"file:///tmp/app.ipa",
+            @"http://github.com/o/r/releases/download/v/a.ipa"]) {
+            NSURL *url = [NSURL URLWithString:link];
+            check([LGPackageURL(url,YES) isEqual:url], @"其他来源和含凭证链接不交给代理");
+        }
         check([LGResolveURL(@"app.ipa", base).absoluteString isEqual:@"https://example.org/source/app.ipa"], @"普通相对路径");
         NSURL *url = LGResolveURL(@"/ipa/a.ipa", base);
         check([url.absoluteString isEqual:@"https://example.org/ipa/a.ipa"], [NSString stringWithFormat:@"站点根相对路径 → %@", url]);
@@ -415,6 +431,10 @@ int main(int argc, const char **argv) {
         b.latestVersion = LGBestVersionForApp(@{@"versions":@[last]},base);
         LGEntry *installed = [LGEntry new];
         installed.version = @"2.0"; installed.buildVersion = @"11";
+        check(LGStoreReleaseMatches(a,b) && !LGStoreReleaseMatches(a,nil), @"相同版本链接可保留详情，移除源后不可继续安装");
+        LGSourceApp *changedLink = [LGSourceApp new];
+        changedLink.latestVersion = LGBestVersionForApp(@{@"version":@"2.0",@"buildNumber":@"12",@"downloadURL":@"replacement.ipa"},base);
+        check(!LGStoreReleaseMatches(a,changedLink), @"相同版本更换下载链接后不沿用旧详情");
         check(LGSourceHasUpdateForEntry(b, installed), @"单独给出 build 12 可以检测更新");
         check(LGSourceHasUpdateForEntry(a, installed), [NSString stringWithFormat:@"同源 10、12 对本地 11，选中了 %@", a.latestVersion.buildVersion]);
         {
@@ -423,18 +443,25 @@ int main(int argc, const char **argv) {
             other.developerName = @"Studio"; latest.latestVersion = LGBestVersionForApp(@{@"versions":@[first]},base);
             NSArray *source = @[fresh,latest,other,a];
             NSDictionary *localApps = @{a.bundleId:installed, latest.bundleId:installed};
-            NSUInteger up, available;
-            check([LGSourceRows(source,localApps,@"",&up,&available) isEqual:@[a,fresh,other,latest]] &&
-                  up==1 && available==2, @"应用源保留组内顺序，优先更新，再显示可安装和最新");
-            check([LGSourceRows(source,localApps,@"studio",&up,&available) isEqual:@[other]] &&
-                  up==0 && available==1, @"按开发者筛选后重新计算分组");
-            check(!LGSourceRows(source,localApps,@"absent",&up,&available).count && !up && !available,
-                  @"空搜索结果清除分组计数");
+            NSArray *updates;
+            NSDictionary *categories;
+            fresh.categories = @[@"Tools", @"Music"];
+            other.categories = @[@"tools"];
+            a.categories = @[@"Music"];
+            NSArray *rows = LGSourceRows(source,localApps,&updates,&categories);
+            check([rows isEqual:@[a,fresh,other,latest]] && [updates isEqual:@[a]], @"更新页只列出本机有更新的应用，含同版本不同构建");
+            check([categories[@"Tools"] isEqual:@[fresh,other]] && [categories[@"Music"] isEqual:@[a,fresh]] &&
+                  categories.count == 2, @"合并大小写不同的标签，多分类保留同一应用");
+            check([LGSearchApps(rows,@"studio") isEqual:@[other]] && [LGSearchApps(categories[@"Music"],@"free") isEqual:@[fresh]], @"开发者和分类内搜索");
+            check([LGSearchApps(rows,@"music") isEqual:@[a,fresh]] && !LGSearchApps(updates,@"absent").count, @"标签搜索和更新页无结果");
+            LGSourceRows(source,@{},&updates,&categories);
+            check(!updates.count, @"回锁后剔除不在可见安装清单中的更新");
         }
         a.latestVersion = LGBestVersionForApp(@{@"versions":@[first]},base);
         LGSourceApp *ab = LGMergeSources(@[a,b])[a.bundleId], *ba = LGMergeSources(@[b,a])[a.bundleId];
         check(LGSourceHasUpdateForEntry(ab,installed) && LGSourceHasUpdateForEntry(ba,installed), [NSString stringWithFormat:@"跨源两种顺序分别选中 %@、%@",ab.latestVersion.buildVersion, ba.latestVersion.buildVersion]);
         NSDictionary *modern = @{@"bundleIdentifier":@"org.example.app", @"name":@"Example", @"developerName":@"Dev",
+            @"category":@"utilities", @"categories":@[@"工具", @"games"], @"tags":@[@"  IPA，ipa", @{@"name":@"摄影"}, NSNull.null, @4],
             @"subtitle":@"Subtitle", @"localizedDescription":@"Summary", @"versions":@[first,
             @{@"version":@"2.0",@"buildNumber":@12,@"downloadURL":@"/test.ipa",@"localizedDescription":@"Notes",
               @"date":@"2026-12-16T12:00:00Z",@"size":@1024,@"minOSVersion":@"16.0"}],
@@ -451,6 +478,8 @@ int main(int argc, const char **argv) {
               LGParseSourceData([@"{\"apps\":[]}" dataUsingEncoding:NSUTF8StringEncoding], base, NULL) != nil,
               @"源异常与有效空列表分开处理");
         NSArray<LGSourceApp *> *parsed = LGParseSourceData(json, base, NULL);
+        check([parsed.firstObject.categories isEqual:@[@"工具",@"游戏",@"IPA",@"摄影"]] &&
+              [parsed.lastObject.categories isEqual:@[@"未分类"]], @"分类与标签规范化去重，缺失标签仍可浏览");
         check(parsed.count == 2 && [parsed.firstObject.summary isEqual:@"Summary"] &&
               [parsed.firstObject.subtitle isEqual:@"Subtitle"] && [parsed.firstObject.developerName isEqual:@"Dev"], @"读取应用详情");
         LGSourceVersion *release = parsed.firstObject.latestVersion;
@@ -588,18 +617,18 @@ int main(int argc, const char **argv) {
             NSArray *saved = LGReorderMembers(@[@1,@"hidden",@2,@3,@4,@5,@6,@7,@8,@9,@10],order);
             check([saved isEqual:@[@10,@"hidden",@1,@2,@3,@4,@5,@6,@7,@8,@9]], @"文件夹跨页重排保留不可见成员的位置");
             check(!LGReorderMembers(@[@1,@2],@[@1,@3]) && !LGReorderMembers(@[@1,@2],@[@1,@1]), @"拒绝过期或重复成员");
-            check([LGGridPreferenceKeys() containsObject:LGAsNew] && [LGGridPreferenceKeys() containsObject:LGByDate], @"备份和清除涵盖安装偏好与来源排序");
+            check([LGGridPreferenceKeys() containsObject:LGUseGHProxy] && [LGGridPreferenceKeys() containsObject:LGByDate], @"备份和清除涵盖代理偏好与来源排序");
         }
         {
             LGEntry *original = [LGEntry new], *copy = [LGEntry new];
             original.bundleId = copy.bundleId = @"org.example.app";
             original.folder = @"first.app";
             copy.folder = @"second.app";
-            check([LGInstallIconKey(original.bundleId,@[original],nil,NO) isEqual:LGCustomizationKey(original)], @"来源更新定位唯一原图标");
-            check([LGInstallIconKey(original.bundleId,@[original,copy],copy,NO) isEqual:LGCustomizationKey(copy)], @"长按更新仅定位选中副本");
-            check(!LGInstallIconKey(original.bundleId,@[original,copy],nil,NO) && !LGInstallIconKey(original.bundleId,@[original],original,YES), @"同包不明确或安装为副本时不覆盖原图标");
-            check(!LGInstallIconKey(original.bundleId,@[copy],original,NO), @"目标已移除时不绑定其他图标");
-            check(!LGInstallIconKey(nil,@[one],nil,NO), @"无包标识时不猜测目标");
+            check([LGInstallIconKey(original.bundleId,@[original],nil) isEqual:LGCustomizationKey(original)], @"来源更新定位唯一原图标");
+            check([LGInstallIconKey(original.bundleId,@[original,copy],copy) isEqual:LGCustomizationKey(copy)], @"长按更新仅定位选中副本");
+            check(!LGInstallIconKey(original.bundleId,@[original,copy],nil), @"同包不明确时不覆盖原图标");
+            check(!LGInstallIconKey(original.bundleId,@[copy],original), @"目标已移除时不绑定其他图标");
+            check(!LGInstallIconKey(nil,@[one],nil), @"无包标识时不猜测目标");
         }
         NSString *g1 = @"folder:1", *g2 = @"folder:2";
         NSArray *groups = LGAssignFolder(@[], k1, g1, @"工作");

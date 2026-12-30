@@ -1,4 +1,5 @@
 #import "LGInstallSupport.h"
+#import "LGSourceManager.h"
 #import <QuartzCore/QuartzCore.h>
 
 @implementation LGInstallRing {
@@ -86,14 +87,16 @@
     return self;
 }
 
-- (void)start {
+- (void)startWithGHProxy:(BOOL)enabled {
     if (_session || !self.completionBlock) return;
-    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.defaultSessionConfiguration;
+    NSURL *requestURL = LGPackageURL(_url, enabled);
+    NSURLSessionConfiguration *configuration = [requestURL isEqual:_url] ?
+        NSURLSessionConfiguration.defaultSessionConfiguration : NSURLSessionConfiguration.ephemeralSessionConfiguration;
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     configuration.timeoutIntervalForRequest = 30;
     configuration.timeoutIntervalForResource = 20 * 60;
     _session = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:NSOperationQueue.mainQueue];
-    [[_session downloadTaskWithURL:_url] resume];
+    [[_session downloadTaskWithURL:requestURL] resume];
 }
 
 - (void)cancel {
@@ -121,6 +124,17 @@
             return;
         }
     }
+    // Some proxies return a web page with HTTP 200. IPA files begin with a ZIP local header.
+    if (task.originalRequest.URL && ![task.originalRequest.URL isEqual:_url]) {
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingFromURL:location error:nil];
+        NSData *header = [file readDataUpToLength:4 error:nil];
+        [file closeAndReturnError:nil];
+        if (header.length != 4 || memcmp(header.bytes, "PK\003\004", 4)) {
+            _finishError = [NSError errorWithDomain:@"LCPlusInstall" code:1 userInfo:@{
+                NSLocalizedDescriptionKey:@"代理未返回有效的安装包"}];
+            return;
+        }
+    }
     // The caller generates a unique destination for each download.
     NSError *error = nil;
     if (![NSFileManager.defaultManager moveItemAtURL:location toURL:_destinationURL error:&error]) _finishError = error;
@@ -130,6 +144,14 @@
     if (session != _session) return;
     [session finishTasksAndInvalidate];
     _session = nil;
+    BOOL proxied = task.originalRequest.URL && ![task.originalRequest.URL isEqual:_url];
+    if (proxied && (_finishError || error) && error.code != NSURLErrorCancelled &&
+        ![_finishError.domain isEqual:NSCocoaErrorDomain]) {
+        _finishError = nil;
+        if (self.progressBlock) self.progressBlock(0, -1);
+        [self startWithGHProxy:NO];
+        return;
+    }
     void (^completion)(NSURL *, NSError *) = self.completionBlock;
     self.completionBlock = nil;
     self.progressBlock = nil;
