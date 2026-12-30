@@ -6034,14 +6034,22 @@ static NSString *LGLogPath(void) {
 }
 static void LGAppendLog(NSString *message) {
     NSLog(@"[LCGridLayout] %@", message);
+    // All writes run on LGLogQueue. An appearance hook can log before the first main-queue turn.
+    static BOOL started;
     NSURL *url = [NSURL fileURLWithPath:LGLogPath()];
-    [NSFileManager.defaultManager createDirectoryAtURL:url.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    NSFileManager *fm = NSFileManager.defaultManager;
     NSData *data = [[NSString stringWithFormat:@"%@ pid=%d %@\n", NSDate.date, getpid(), message] dataUsingEncoding:NSUTF8StringEncoding];
-    // Bounded, plugin-owned log only; no application names or container paths.
-    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
-    if (!attrs || [attrs fileSize] > 131072) { [data writeToURL:url atomically:YES]; return; }
-    NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:url.path];
-    @try { [file seekToEndOfFile]; [file writeData:data]; [file closeFile]; } @catch (__unused NSException *e) {}
+    NSDictionary *attrs = started ? [fm attributesOfItemAtPath:url.path error:nil] : nil;
+    NSError *error = nil;
+    if (!attrs || [attrs fileSize] + data.length > 131072) {
+        if (!attrs) [fm createDirectoryAtURL:url.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error];
+        if (!error) started = [data writeToURL:url options:NSDataWritingAtomic error:&error];
+    } else {
+        NSFileHandle *file = [NSFileHandle fileHandleForWritingToURL:url error:&error];
+        if ([file seekToEndReturningOffset:NULL error:&error]) [file writeData:data error:&error];
+        [file closeAndReturnError:nil];
+    }
+    if (error) NSLog(@"[LCGridLayout] Log write failed: %@ %ld", error.domain, (long)error.code);
 }
 static dispatch_queue_t LGLogQueue(void) {
     static dispatch_queue_t queue;
@@ -6465,10 +6473,6 @@ static NSArray<NSString *> *LGAutomaticSortModes(void) {
 
 static NSString *LGValidatedSort(NSString *mode) {
     return [mode isEqual:@"custom"] || (mode.length && [LGAutomaticSortModes() containsObject:mode]) ? mode : @"default";
-}
-
-static NSString *LGSelectedSortMode(NSString *mode) {
-    return [mode isEqual:@"manual"] ? @"custom" : LGValidatedSort(mode);
 }
 
 // LCPlus manual pages take precedence. Only read LC's own grid order.
@@ -8119,6 +8123,8 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 @property(nonatomic) BOOL draggingCell;
 @property(nonatomic) BOOL arranging;
 @property(nonatomic, strong) UIButton *layoutButton;
+@property(nonatomic, copy) NSArray<UIBarButtonItem *> *savedLeftItems;
+@property(nonatomic, copy) NSArray<UIBarButtonItem *> *savedRightItems;
 @property(nonatomic) BOOL layoutEditor;
 @property(nonatomic, weak) LGGridController *layoutOwner;
 @property(nonatomic, weak) LGGridController *activeEditor;
@@ -8496,7 +8502,7 @@ static void LGObserveImport(NSProgress *progress);
         }
     }
     UIEdgeInsets safe = self.view.safeAreaInsets;
-    if ([self lgHoldInstallHeader] && self.lastTopInset > 0 &&
+    if ((self.savedRightItems || [self lgHoldInstallHeader]) && self.lastTopInset > 0 &&
         CGSizeEqualToSize(self.panel.bounds.size, self.view.bounds.size)) return;
     CGFloat top = [self lgTopInset];
     if (fabs(top - self.lastTopInset) >= 1 || !UIEdgeInsetsEqualToEdgeInsets(safe, self.lastSafeInsets)) {
@@ -8512,7 +8518,7 @@ static void LGObserveImport(NSProgress *progress);
     BOOL sameSize = self.lastTopInset > 0 && CGSizeEqualToSize(self.panel.bounds.size, self.view.bounds.size);
     BOOL transitioning = self.navigationController.transitionCoordinator || self.presentedViewController ||
         self.activeGridMenu || self.folderCard || [self gridIsMoving] || !self.onAppsTab;
-    if (sameSize && [self lgHoldInstallHeader]) {
+    if (sameSize && (self.savedRightItems || [self lgHoldInstallHeader])) {
         safe.top = self.lastSafeInsets.top;
         transitioning = YES;
     } else if (sameSize && transitioning) safe = self.lastSafeInsets;
@@ -9891,7 +9897,7 @@ static void LGObserveImport(NSProgress *progress);
     self.titleLabel.text = self.layoutEditor ? @"自订布局" : @"App";
     self.folderTitle.text = folder.name;
     self.footer.hidden = folder && ![folder.groupID isEqual:LGHiddenGroup];
-    self.layoutButton.hidden = !self.arranging;
+    self.layoutButton.hidden = !self.arranging || self.savedRightItems != nil;
     [self.layoutButton setTitle:@"完成" forState:UIControlStateNormal];
     [self.view setNeedsLayout];
     [self rebuildSpaces:results];
@@ -11278,7 +11284,22 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     self.arranging = editing;
     if (self.folderCard) self.folderBackdrop.accessibilityLabel = editing ? @"完成整理" : @"关闭文件夹";
     self.longPress.enabled = editing;
-    self.layoutButton.hidden = !editing;
+    self.search.userInteractionEnabled = !editing;
+    UINavigationItem *nav = self.parentViewController.navigationItem;
+    BOOL animate = self.onAppsTab && !UIAccessibilityIsReduceMotionEnabled();
+    if (editing && self.hasNativeGrid && !self.savedRightItems && nav.rightBarButtonItems.count) {
+        self.savedLeftItems = nav.leftBarButtonItems;
+        self.savedRightItems = nav.rightBarButtonItems;
+        UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+            target:self action:@selector(endLayoutMode)];
+        [nav setLeftBarButtonItems:nil animated:animate];
+        [nav setRightBarButtonItems:@[done] animated:animate];
+    } else if (!editing && self.savedRightItems) {
+        [nav setLeftBarButtonItems:self.savedLeftItems animated:animate];
+        [nav setRightBarButtonItems:self.savedRightItems animated:animate];
+        self.savedLeftItems = self.savedRightItems = nil;
+    }
+    self.layoutButton.hidden = !editing || self.savedRightItems != nil;
     [self.layoutButton setTitle:@"完成" forState:UIControlStateNormal];
     [self.view setNeedsLayout];
     for (UICollectionView *collection in self.spaceCollections.allValues) {
@@ -11315,10 +11336,15 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 }
 
 - (void)beginArranging {
-    if (self.pendingInstall || self.openFolderID || self.search.text.length || self.arranging || !self.onAppsTab) return;
-    if (self.followSort) return;
+    if (self.pendingInstall || self.arranging || self.draggingCell || !self.onAppsTab || self.nativeMode) return;
+    if (self.openFolderID) { [self sortFolder:self.openFolderID]; return; }
     [self.view endEditing:YES];
-    [self setSearchRevealed:NO animated:NO];
+    if (self.search.text.length) {
+        self.search.text = @"";
+        [self filter];
+    }
+    if (self.followSort) LGChooseSort(@"custom");
+    if (self.followSort) return;
     [self setEditingGrid:YES];
 }
 
@@ -11799,6 +11825,7 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     if (!item || self.navigationController.topViewController != self.parentViewController) return;
     static char boundKey, editKey;
     if (self.hasNativeGrid) {
+        if (self.savedRightItems) return;
         NSArray<UIBarButtonItem *> *buttons = item.rightBarButtonItems;
         NSString *label = nil;
         NSUInteger index = 0;
@@ -11813,46 +11840,23 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
         if (index == buttons.count) return;
         UIBarButtonItem *button = buttons[index];
         UIBarButtonItem *original = objc_getAssociatedObject(button, &editKey);
+        if (self.nativeMode && !original) return;
+        if (!self.nativeMode && original && button.target == self) return;
+        NSMutableArray *updated = buttons.mutableCopy;
         if (self.nativeMode) {
-            if (original) {
-                NSMutableArray *restored = buttons.mutableCopy;
-                restored[index] = original;
-                item.rightBarButtonItems = restored;
-            }
-            return;
-        }
-        if (original && objc_getAssociatedObject(button, &boundKey) == self.menuBindingID) return;
-        __weak typeof(self) weakGrid = self;
-        NSString *selected = LGSelectedSortMode(self.sortPreferences[@"mode"]);
-        NSMutableArray *actions = [NSMutableArray new];
-        for (NSString *mode in LGAutomaticSortModes()) {
-            NSString *title = [mode isEqual:@"default"] ? @"跟随 LC 网格顺序" : LGSortDisplayName(mode);
-            UIAction *action = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(__unused UIAction *sender) {
-                dispatch_async(dispatch_get_main_queue(), ^{ LGChooseSort(mode); });
-            }];
-            if ([selected isEqual:mode]) action.state = UIMenuElementStateOn;
-            [actions addObject:action];
-        }
-        UIAction *arrange = LGMenuAction(@"自订", @"square.grid.3x3", ^{ [weakGrid arrangeFromNativeSort]; });
-        if ([selected isEqual:@"custom"]) arrange.state = UIMenuElementStateOn;
-        [actions addObject:arrange];
-        UIMenu *menu = [UIMenu menuWithTitle:@"排序方式" children:actions];
-        if (original) {
-            objc_setAssociatedObject(button, &boundKey, self.menuBindingID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            button.menu = menu;
+            updated[index] = original;
         } else {
-            // Never share a primary action with LC's native edit mode.
-            UIImage *image = button.image ?: [UIImage systemImageNamed:@"square.grid.2x2"];
-            UIBarButtonItem *sort = [[UIBarButtonItem alloc] initWithImage:image menu:menu];
-            sort.style = button.style;
-            sort.tintColor = button.tintColor;
-            sort.accessibilityLabel = @"LCPlus 排序与布局";
-            objc_setAssociatedObject(sort, &editKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(sort, &boundKey, self.menuBindingID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            NSMutableArray *updated = buttons.mutableCopy;
-            updated[index] = sort;
-            item.rightBarButtonItems = updated;
+            // Match LC's one-tap layout button without starting its underlying editor.
+            UIBarButtonItem *source = original ?: button;
+            UIImage *image = source.image ?: [UIImage systemImageNamed:@"square.grid.2x2"];
+            UIBarButtonItem *edit = [[UIBarButtonItem alloc] initWithImage:image style:source.style
+                target:self action:@selector(beginArranging)];
+            edit.tintColor = source.tintColor;
+            edit.accessibilityLabel = source.accessibilityLabel ?: source.primaryAction.title ?: @"整理布局";
+            objc_setAssociatedObject(edit, &editKey, source, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            updated[index] = edit;
         }
+        item.rightBarButtonItems = updated;
         return;
     }
     for (UIBarButtonItem *button in item.rightBarButtonItems) {
@@ -12697,6 +12701,7 @@ static BOOL LGForcingLayout = NO;
 static void LGDetachOverlay(LGGridController *grid) {
     if (!grid) return;
     [grid finishSpaceDragCancelled:YES];
+    if (grid.savedRightItems) [grid setEditingGrid:NO];
     [grid lgFreezeHostContent:NO];
     [grid lgSuppressNativeSearch:NO];
     [grid willMoveToParentViewController:nil];
@@ -13016,10 +13021,6 @@ __attribute__((constructor)) static void LGInitialize(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             LGInstallImportObserver();
             LGInstallImportIconObserver();
-            // Start every launch with a clean log. LGLog appends and only rewrites past
-            // 128 KB, so old processes' lines used to pile up and the exported file was
-            // mostly history. One session per file is what the export button implies.
-            [NSFileManager.defaultManager removeItemAtPath:LGLogPath() error:nil];
             LGLog([NSString stringWithFormat:@"Host gate passed: LiveContainer %@ (>= 3.8.0); %@ loaded; hooks viewWillAppear=%d viewDidLayoutSubviews=%d",
                    LGDetectedVersion ?: @"?", LGLoadedName(), LGWillAppearHooked, LGDidLayoutHooked]);
             LGLog(LGNativeHooksInstalled ? @"Native customization hooks installed" : @"Native customization unavailable: LCAppInfo interface mismatch; grid only");
@@ -13427,8 +13428,7 @@ void LGClearPluginStorage(BOOL reset, void (^completion)(BOOL)) {
             [grid.unlockContext invalidate];
             grid.unlockContext = nil;
             [grid finishSpaceDragCancelled:YES];
-            grid.arranging = NO;
-            grid.longPress.enabled = NO;
+            if (grid.arranging) [grid setEditingGrid:NO];
             [grid dismissFolderCard];
             grid.openFolderID = nil;
             grid.search.text = @"";

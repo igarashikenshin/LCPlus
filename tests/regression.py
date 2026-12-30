@@ -756,11 +756,11 @@ int main(int argc, const char **argv) {
               @"读取新版原生网格顺序，新增副本保留扫描次序");
         for (NSString *mode in LGAutomaticSortModes()) {
             [host setObject:mode forKey:@"LCAppSortType"];
-            check([LGSelectedSortMode(LGGridSort(host,local)[@"mode"]) isEqual:mode] &&
+            NSString *expected = [mode isEqual:@"default"] ? @"grid" : mode;
+            check([LGGridSort(host,local)[@"mode"] isEqual:expected] &&
                   [[host arrayForKey:@"LCAppGridOrder"] isEqual:@[ten.nativeSortID]],
-                  [@"新版排序菜单选中状态与原生顺序 " stringByAppendingString:mode]);
+                  [@"兼容已有排序偏好并保留原生顺序 " stringByAppendingString:mode]);
         }
-        check([LGSelectedSortMode(@"manual") isEqual:@"custom"], @"手动分页对应自订菜单项");
         [host setObject:@"custom" forKey:@"LCAppSortType"];
         check([LGGridSort(host,local)[@"mode"] isEqual:@"manual"], @"已有自订布局不被 LC 网格覆盖");
         [host removeObjectForKey:@"LCAppSortType"];
