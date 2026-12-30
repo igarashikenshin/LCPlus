@@ -4381,6 +4381,25 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     }
 }
 
+static UIWindow *LCSidebarHostWindow(void) {
+    // The dock's window can differ from the key window during a presentation.
+    id dock = LGGet(LCFindHostClass(@"MultitaskDockManager"), @"shared");
+    UIView *host = LGGet(dock, @"windowHostingView");
+    UIWindow *window = [host isKindOfClass:UIView.class] ? host.window : nil;
+    if (window && !window.hidden && window.windowScene.activationState == UISceneActivationStateForegroundActive)
+        return window;
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
+            if (candidate.hidden || !candidate.rootViewController || candidate.windowLevel != UIWindowLevelNormal) continue;
+            if (candidate.isKeyWindow) return candidate;
+            if (!fallback) fallback = candidate;
+        }
+    }
+    return fallback;
+}
+
 - (void)performSetup {
     if (self.isSetup) {
         [self ensureWindowAttached];
@@ -4410,14 +4429,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
 
     // 多任务宿主模式：直接挂载在最高层非系统窗口上，避免创建覆盖 LC 原生窗口的独立 UIWindow。
     if (gIsMultitaskHostMode) {
-        UIWindow *hostWin = nil;
-        for (UIWindow *w in scene.windows) {
-            if (w.hidden || !w.rootViewController) continue;
-            NSString *wCls = NSStringFromClass([w class]);
-            if ([wCls containsString:@"Keyboard"] || [wCls containsString:@"TextEffects"] || [wCls containsString:@"StatusBar"]) continue;
-            if (w.isKeyWindow) { hostWin = w; }
-            if (!hostWin) hostWin = w;
-        }
+        UIWindow *hostWin = LCSidebarHostWindow();
         if (!hostWin) return;
 
         LCPlusOverlayController *controller = [[LCPlusOverlayController alloc] init];
@@ -4456,19 +4468,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
 
 - (void)ensureWindowAttached {
     if (self.hostOverlayView) {
-        UIWindow *targetWin = nil;
-        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if (![s isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)s).windows) {
-                if (w.hidden || !w.rootViewController) continue;
-                NSString *wCls = NSStringFromClass([w class]);
-                if ([wCls containsString:@"Keyboard"] || [wCls containsString:@"TextEffects"] ||
-                    [wCls containsString:@"StatusBar"]) continue;
-                if (w.isKeyWindow) { targetWin = w; break; }
-                if (!targetWin) targetWin = w;
-            }
-            if (targetWin) break;
-        }
+        UIWindow *targetWin = LCSidebarHostWindow();
         if (targetWin && self.hostOverlayView.superview != targetWin) {
             [self.hostOverlayView removeFromSuperview];
             self.hostOverlayView.frame = targetWin.bounds;
@@ -5397,6 +5397,7 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
     // 门禁 2：LiveContainer 宿主自身进程（未加载单任务客体 App 时）绝不当作单任务客体。
     if (LCIsLiveContainerHostProcess()) return NO;
 
+    if ([NSUserDefaults respondsToSelector:@selector(lcGuestAppId)] && [NSUserDefaults lcGuestAppId].length) return YES;
     // 环境变量特征
     if (getenv("LC_APP_ID") || getenv("LC_HOME_PATH")) {
         return YES;
@@ -5852,7 +5853,7 @@ static void LCDesktopShortcutInstallOpenURLHook(void) {
 static BOOL LGVersionAtLeast(NSString *version, NSString *minimum);
 static BOOL LCSupportedHostVersion(NSBundle *bundle) {
     NSString *version = bundle.infoDictionary[@"CFBundleShortVersionString"];
-    return [version isKindOfClass:NSString.class] && LGVersionAtLeast(version, @"3.8.18");
+    return [version isKindOfClass:NSString.class] && LGVersionAtLeast(version, @"3.8.0");
 }
 
 __attribute__((constructor)) static void LCPlusInit(void) {
@@ -6463,6 +6464,11 @@ static BOOL LGImportAlive(BOOL cancelled, BOOL finished, BOOL sawBar, BOOL visib
     if (elapsed < 0.55) return YES;
     if (finished && stalled >= 0.45) return NO;
     return !(sawBar && !visible && missing >= 0.65);
+}
+
+static BOOL LGEditLayoutTitle(NSString *title, NSString *localized) {
+    return title.length && ([title isEqual:localized] || [title isEqual:@"lc.appList.editLayout"] ||
+        [title isEqual:@"编辑布局"] || [title isEqual:@"編輯佈局"] || [title isEqual:@"Edit Layout"]);
 }
 
 static BOOL LGNativeAppPageName(NSString *name) {
@@ -9915,6 +9921,12 @@ static void LGObserveImport(NSProgress *progress);
         return;
     }
     NSArray *saved = [defaults arrayForKey:LGSpaces];
+    // Folder edits and returning from the editor may omit the inventory.
+    if (!keys.count && self.entries.count) {
+        NSMutableArray *visibleKeys = [NSMutableArray arrayWithCapacity:self.entries.count];
+        for (LGEntry *entry in self.entries) [visibleKeys addObject:LGCustomizationKey(entry)];
+        keys = visibleKeys;
+    }
     self.spaces = LGGridPages(LGNormalizeSpaces(saved, keys), groups, nil);
     if (![self.spaces isEqual:saved]) [defaults setObject:self.spaces forKey:LGSpaces];
 }
@@ -11180,7 +11192,10 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     NSInteger edge = LGDragEdge(local.x, local.y, viewport.size.width, viewport.size.height);
     if (edge != self.dragEdge) { self.dragEdge = edge; self.dragEdgeSince = now; }
     if (edge) {
-        if (now-self.dragEdgeSince >= 0.55) { self.dragEdgeSince = now; [self crossSpaceEdge:edge]; }
+        if (self.dragEdgeSince > 0 && now-self.dragEdgeSince >= 0.55) {
+            self.dragEdgeSince = 0; // re-arm only after leaving this edge
+            [self crossSpaceEdge:edge];
+        }
         return;
     }
     if (!CGRectContainsPoint(viewport, finger)) return;
@@ -11260,7 +11275,14 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     NSUInteger idx = [[self entriesForCollection:self.collection] indexOfObject:self.pressEntry];
     LGCell *target = idx == NSNotFound ? nil : (LGCell *)[self.collection cellForItemAtIndexPath:[NSIndexPath indexPathForItem:idx inSection:0]];
     if (![target.representedEntryKey isEqual:preview.representedEntryKey]) target = nil;
-    target.contentView.alpha = 1;
+    // UIKit can still be moving cells when the finger lifts. Restore every
+    // suppressed visible cell, even if the destination isn't materialized yet.
+    [UIView performWithoutAnimation:^{
+        for (UICollectionView *page in self.spaceCollections.allValues)
+            for (LGCell *cell in page.visibleCells)
+                if (cell.contentView.alpha == 0) cell.contentView.alpha = 1;
+        target.contentView.alpha = 1;
+    }];
     if (preview.icon.image && preview.displayedIconKey) [target acceptImage:preview.icon.image key:preview.displayedIconKey];
     for (NSUInteger i = 0; i < preview.miniKeys.count; i++)
         if (preview.miniKeys[i].length && preview.miniViews[i].image)
@@ -11832,31 +11854,25 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     if (!item || self.navigationController.topViewController != self.parentViewController) return;
     static char boundKey, editKey;
     if (self.hasNativeGrid) {
-        UIBarButtonItem *edit = nil;
-        for (UIBarButtonItem *candidate in item.rightBarButtonItems) {
-            if (objc_getAssociatedObject(candidate, &editKey)) { edit = candidate; break; }
-            if (self.nativeMode || !candidate.primaryAction) continue;
-            NSString *label = [LGGet(NSUserDefaults.class, @"lcMainBundle") localizedStringForKey:@"lc.appList.editLayout" value:nil table:nil];
-            if (label.length && ([candidate.accessibilityLabel isEqual:label] || [candidate.primaryAction.title isEqual:label])) {
-                edit = candidate;
-                break;
-            }
-        }
-        if (!edit) return;
-        UIAction *saved = objc_getAssociatedObject(edit, &editKey);
+        NSArray<UIBarButtonItem *> *buttons = item.rightBarButtonItems;
+        NSString *label = [LGGet(NSUserDefaults.class, @"lcMainBundle") localizedStringForKey:@"lc.appList.editLayout" value:nil table:nil];
+        NSUInteger index = [buttons indexOfObjectPassingTest:^BOOL(UIBarButtonItem *button, NSUInteger idx, BOOL *stop) {
+            if (objc_getAssociatedObject(button, &editKey)) return YES;
+            if (self.nativeMode) return NO;
+            return LGEditLayoutTitle(button.accessibilityLabel, label) || LGEditLayoutTitle(button.primaryAction.title, label);
+        }];
+        if (!buttons.count || index == NSNotFound) return;
+        UIBarButtonItem *button = buttons[index];
+        UIBarButtonItem *original = objc_getAssociatedObject(button, &editKey);
         if (self.nativeMode) {
-            if (saved) {
-                edit.menu = nil;
-                edit.primaryAction = saved;
-                objc_setAssociatedObject(edit, &editKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (original) {
+                NSMutableArray *restored = buttons.mutableCopy;
+                restored[index] = original;
+                item.rightBarButtonItems = restored;
             }
             return;
         }
-        if (saved && objc_getAssociatedObject(edit, &boundKey) == self.menuBindingID) return;
-        if (!saved) {
-            objc_setAssociatedObject(edit, &editKey, edit.primaryAction, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            edit.primaryAction = nil;
-        }
+        if (original && objc_getAssociatedObject(button, &boundKey) == self.menuBindingID) return;
         __weak typeof(self) weakGrid = self;
         NSString *selected = LGSelectedSortMode(self.sortPreferences[@"mode"]);
         NSMutableArray *actions = [NSMutableArray new];
@@ -11871,8 +11887,21 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
         UIAction *arrange = LGMenuAction(@"自订", @"square.grid.3x3", ^{ [weakGrid arrangeFromNativeSort]; });
         if ([selected isEqual:@"custom"]) arrange.state = UIMenuElementStateOn;
         [actions addObject:arrange];
-        objc_setAssociatedObject(edit, &boundKey, self.menuBindingID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        edit.menu = [UIMenu menuWithTitle:@"排序方式" children:actions];
+        UIMenu *menu = [UIMenu menuWithTitle:@"排序方式" children:actions];
+        if (original) {
+            objc_setAssociatedObject(button, &boundKey, self.menuBindingID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            button.menu = menu;
+        } else {
+            // Never share a primary action with LC's native edit mode.
+            UIBarButtonItem *sort = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"arrow.up.arrow.down"]
+                                                                    menu:menu];
+            sort.accessibilityLabel = @"LCPlus 排序与布局";
+            objc_setAssociatedObject(sort, &editKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(sort, &boundKey, self.menuBindingID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            NSMutableArray *updated = buttons.mutableCopy;
+            updated[index] = sort;
+            item.rightBarButtonItems = updated;
+        }
         return;
     }
     for (UIBarButtonItem *button in item.rightBarButtonItems) {
@@ -11991,7 +12020,11 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     if (saved[@"name"]) [custom addObject:LGMenuAction(@"恢复原名称", @"arrow.uturn.backward", ^{ [weakSelf resetCustomization:@"name" forEntry:entry]; })];
     if (saved[@"icon"]) [custom addObject:LGMenuAction(@"恢复原图标", @"arrow.uturn.backward", ^{ [weakSelf resetCustomization:@"icon" forEntry:entry]; })];
     [actions addObject:[UIMenu menuWithTitle:@"自定义外观" image:[UIImage systemImageNamed:@"paintbrush"] identifier:nil options:0 children:custom]];
-    if (!entry.hidden) [actions addObject:LGMenuAction(@"隐藏", @"eye.slash", ^{ [weakSelf hideEntry:entry]; })];
+    if (!entry.hidden || LGSessionHiddenUnlocked) {
+        [actions addObject:LGMenuAction(entry.hidden ? @"取消隐藏" : @"隐藏", entry.hidden ? @"eye" : @"eye.slash", ^{
+            [weakSelf runAfterGridMenu:^{ [weakSelf changeVisibilityForEntry:entry]; }];
+        })];
+    }
     if (!entry.shared) {
         UIAction *uninstall = LGMenuAction(@"卸载", @"trash", ^{ [weakSelf confirmUninstallEntry:entry]; });
         uninstall.attributes = UIMenuElementAttributesDestructive;
@@ -12069,23 +12102,56 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     [self presentAlert:alert retries:3];
 }
 
-- (void)hideEntry:(LGEntry *)entry {
-    NSURL *metaURL = [entry.url URLByAppendingPathComponent:@"LCAppInfo.plist"];
-    BOOL exists = NO;
-    NSMutableDictionary *meta = [LCAppPlist(metaURL, &exists) mutableCopy];
-    if (exists && !meta) {
-        [self showAlertTitle:@"隐藏失败" message:@"无法读取现有应用信息，已保留原文件。请刷新后重试。"];
+- (void)changeVisibilityForEntry:(LGEntry *)entry {
+    if (entry.hidden) {
+        [self setEntry:entry hidden:NO];
         return;
     }
-    if (!meta) meta = [NSMutableDictionary new];
-    meta[@"isHidden"] = @YES;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-    if (!data || ![data writeToURL:metaURL atomically:YES]) {
-        [self showAlertTitle:@"隐藏失败" message:@"无法写入应用元数据，请重试或改用 LC 原生界面。"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"隐藏「%@」？", entry.name]
+        message:@"应用将移入隐藏应用文件夹。解锁后可长按图标取消隐藏。" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"隐藏" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self setEntry:entry hidden:YES];
+    }]];
+    [self presentAlert:alert retries:3];
+}
+
+- (void)setEntry:(LGEntry *)entry hidden:(BOOL)hidden {
+    if (!entry.url || (!hidden && !LGSessionHiddenUnlocked)) return;
+    NSDictionary *meta = nil;
+    LGEntryState state = LGEntryStateFor(entry.url, &meta);
+    if (state == LGEntryStateDamaged || self.allEntriesByKey[LGCustomizationKey(entry)] != entry) {
+        [self showAlertTitle:@"应用信息已变化" message:@"请刷新后重试。"];
+        return;
+    }
+    if ((state == LGEntryStateHidden) == hidden) { [self refresh]; return; }
+    // Use LC's own authentication and model update, including the native grid.
+    Class helper = NSClassFromString(@"LCUITweakHelper");
+    SEL setter = NSSelectorFromString(@"setHidden:completionHandler:");
+    NSArray *models = LGGet(helper, hidden ? @"apps" : @"hiddenApps");
+    for (id model in models) {
+        NSString *path = LGGet(LGGet(model, @"appInfo"), @"bundlePath");
+        if (![path isKindOfClass:NSString.class] || ![path.stringByStandardizingPath isEqual:entry.url.path.stringByStandardizingPath] ||
+            ![model respondsToSelector:setter]) continue;
+        __weak typeof(self) weakSelf = self;
+        ((void (*)(id, SEL, BOOL, id))objc_msgSend)(model, setter, hidden, ^{
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf refresh]; });
+        });
+        return;
+    }
+    // Older LC has no Objective-C model API. Preserve lock and container data.
+    if (!hidden && ![meta[@"isHidden"] boolValue]) {
+        [self showAlertTitle:@"无法取消隐藏" message:@"请通过 LC 原生界面修改该应用。"];
+        return;
+    }
+    NSMutableDictionary *updated = [meta mutableCopy] ?: [NSMutableDictionary new];
+    updated[@"isHidden"] = @(hidden);
+    NSURL *url = [entry.url URLByAppendingPathComponent:@"LCAppInfo.plist"];
+    if (![updated writeToURL:url atomically:YES]) {
+        [self showAlertTitle:@"无法更新应用状态" message:@"请刷新后重试。"];
         return;
     }
     [self refresh];
-    LGLog(@"Hid an app via LCAppInfo.plist");
 }
 
 - (void)confirmUninstallEntry:(LGEntry *)entry {
@@ -13003,7 +13069,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
             // 128 KB, so old processes' lines used to pile up and the exported file was
             // mostly history. One session per file is what the export button implies.
             [NSFileManager.defaultManager removeItemAtPath:LGLogPath() error:nil];
-            LGLog([NSString stringWithFormat:@"Host gate passed: LiveContainer %@ (>= 3.8.18); %@ loaded; hooks viewWillAppear=%d viewDidLayoutSubviews=%d",
+            LGLog([NSString stringWithFormat:@"Host gate passed: LiveContainer %@ (>= 3.8.0); %@ loaded; hooks viewWillAppear=%d viewDidLayoutSubviews=%d",
                    LGDetectedVersion ?: @"?", LGLoadedName(), LGWillAppearHooked, LGDidLayoutHooked]);
             LGLog(LGNativeHooksInstalled ? @"Native customization hooks installed" : @"Native customization unavailable: LCAppInfo interface mismatch; grid only");
             // Polling is now only a safety net: the appearance hooks do the real

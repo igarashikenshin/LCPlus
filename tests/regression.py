@@ -32,6 +32,11 @@ config = extract("static NSString *const LCPlusConfigDidChangeNotification", "st
 #import "Grid/LGSourceManager.h"
 #include <unistd.h>
 static NSString *testFile;
+@interface TestHostBundle : NSObject
+@property(copy) NSDictionary *infoDictionary;
+@end
+@implementation TestHostBundle
+@end
 @interface FakeDefaults : NSObject
 @property(strong) NSMutableDictionary *values;
 @end
@@ -68,6 +73,8 @@ program = r"""
 @end
 """ + extract('static NSArray *LCSidebarGroups(', '// MARK: - 单任务悬浮微珠视图') + extract('static NSArray *LCBlockingSections(', '@interface LCPlusBlockedAppsViewController',core) + extract(
     'static BOOL LGIconRequestMatches(', '\n}',grid) + '\n}\n' + extract(
+    'static BOOL LGVersionAtLeast(NSString *version, NSString *minimum) {', 'static BOOL LGHost(void) {') + extract(
+    'static BOOL LCSupportedHostVersion(NSBundle *bundle) {','__attribute__((constructor)) static void LCPlusInit') + extract(
     'typedef NS_ENUM(NSInteger, LGImportState)', 'static NSString *LGTitle(void);') + extract(
     'static NSArray<NSString *> *LGAutomaticSortModes(void) {', 'static NSDictionary *LGSortPreferences(') + extract(
     'static NSUInteger LGSpaceIndex(', 'static NSUInteger LGCountHidden') + extract(
@@ -660,6 +667,12 @@ int main(int argc, const char **argv) {
         NSArray *movedGroup = LGTransferSpaceApp(withFolders,g2,@"home",1,@"new");
         check([LGGridPages(movedGroup,groups,nil) isEqual:movedGroup] && LGSpaceContainingApp(movedGroup,g2)==1, @"文件夹跨页移动位置可恢复");
         check(LGGridPages(movedGroup,groups,nil)==movedGroup, @"位置不变时复用已规范化的跨页布局");
+        NSArray *transferred = LGTransferSpaceApp(manual,k1,@"home",1,@"new");
+        NSArray *reopened = LGNormalizeSpaces(transferred,@[k1,k2,k10]);
+        NSMutableDictionary *reopenedPages = [NSMutableDictionary new];
+        LGFillPages(reopenedPages,reopened,apps,@{});
+        check([reopenedPages[@"home"] isEqual:@[two]] && [reopenedPages[@"side"] containsObject:one] &&
+              [reopenedPages[@"side"] containsObject:ten] && [reopenedPages[@"side"] count]==2, @"拖动跨页后重新加载，所有应用仍可见且不重复");
         NSArray *emptyHome = @[@{@"id":LGHomeSpace,@"apps":@[]}];
         check([LGGridPages(@[@{@"id":LGHomeSpace,@"apps":@[g1]},@{@"id":@"right",@"apps":@[g2]}],@[],nil)
                isEqual:emptyHome], @"解散最后的文件夹后删除空页并保留主页");
@@ -720,6 +733,13 @@ int main(int argc, const char **argv) {
         check([LGChangedSlots(@[one,two,ten],@[ten,two,one]) isEqual:@[@0,@2]] &&
               [LGChangedSlots(@[ten,two,one],@[one,two,ten]) isEqual:@[@0,@2]], @"双向切换顺序只更新受影响的格子");
         check(LGChangedSlots(apps,apps).count == 0 && LGChangedSlots(apps,@[one,two]) == nil, @"顺序不变无需更新，数量变化走分页更新");
+        check(LGEditLayoutTitle(@"编辑布局", @"Edit Layout") && LGEditLayoutTitle(@"Edit Layout",nil) &&
+              !LGEditLayoutTitle(@"打开链接",@"编辑布局") && !LGEditLayoutTitle(nil,nil), @"识别 LC 编辑布局按钮，保留链接按钮");
+        TestHostBundle *bundleStub = [TestHostBundle new];
+        for (NSString *version in @[@"3.8.0",@"3.8.16",@"3.8.18",@"3.9.0",@"3.7.2"]) {
+            bundleStub.infoDictionary = @{@"CFBundleShortVersionString":version};
+            check(LCSupportedHostVersion((id)bundleStub) == ![version isEqual:@"3.7.2"], [@"宿主版本检查 " stringByAppendingString:version]);
+        }
         check(LGNativeAppPageName(@"LiveContainerSwiftUI.LCAppListViewController") &&
               LGNativeAppPageName(@"LCAppListViewController") && !LGNativeAppPageName(@"OtherLCAppListViewController") &&
               !LGNativeAppPageName(@"LCAppSettingsViewController"), @"识别 UIKit 应用页并排除相似类名和设置页");

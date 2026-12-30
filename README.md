@@ -1,20 +1,22 @@
 # [LCPlus](https://github.com/igarashikenshin/LCPlus)
 
-LCPlus 是一款仅适用于 **LiveContainer 3.8.18 及以上版本** 的 iOS 插件。它将应用列表显示为可分页的图标网格，并提供侧边栏，让你在运行应用时直接切换窗口、调整缩放或进入画中画。
+LCPlus 为 LiveContainer 提供可分页的应用网格、文件夹和侧边栏。当前版本适配 **LiveContainer 3.8.18+**，同时保留 **3.8.16** 的旧版列表支持。
 
 [下载最新版](https://github.com/igarashikenshin/LCPlus/releases/latest) · [安装与启用](#安装与启用) · [使用教程](#使用教程) · [常见问题](#常见问题)
 
 ## 安装与启用
 
-以下步骤以 **LiveContainer 3.8.18 和 LCPlus 1.0.8** 为例。
+下载 [LCPlus.dylib](https://github.com/igarashikenshin/LCPlus/releases/latest/download/LCPlus.dylib)，保存到 iOS「文件」。升级时先停用之前的 LCPlus 和诊断版。**下表只选一种安装方式**，避免同一进程重复加载。
 
-1. 在 iPhone 上下载 [LCPlus.dylib](https://github.com/igarashikenshin/LCPlus/releases/latest/download/LCPlus.dylib)，保存到「文件」。
-2. 打开 LiveContainer（下称 LC）→「设置」→「插件管理」，打开「启用插件」。升级前停用之前的 LCPlus 和诊断版，避免重复加载。
-3. 在「文件」→「我的 iPhone」→ LiveContainer → Tweaks → UIAddOns 中放入 `LCPlus.dylib`。如果没有 `UIAddOns` 文件夹，先打开一次「插件管理」。
-4. 回到「插件管理」，确认「外部插件」下的 LCPlus 已启用。完全退出并重新打开 LC。
-5. 点「外部插件」中的 LCPlus 名称进入设置，也可以长按应用页右下角最下方的按钮。
+| LC 版本和使用场景 | 文件位置 | 启用方式 |
+| --- | --- | --- |
+| 3.8.18+，需要单任务侧边栏 | `Tweaks/global/LCPlus.dylib` | 在模块管理中进入小写的 `global` 文件夹后导入，开启「向 LiveContainer 加载模块」 |
+| 3.8.18+，只使用主界面和多任务 | `Tweaks/UIAddOns/LCPlus.dylib` | 打开「设置 → 插件管理」，开启「启用插件」和「外部插件」下的 LCPlus |
+| 3.8.16 旧版 | `Tweaks/LCPlus.dylib` | 在模块根目录导入，开启「向 LiveContainer 加载模块」 |
 
-> UIAddOns 用于 LC 主界面。仅通过这个目录安装时，单任务客体进程中的侧边栏可能不可用。
+以上路径从「文件 → 我的 iPhone → LiveContainer」开始。没有 `global` 时可自行创建。找不到「向 LiveContainer 加载模块」时，在 LC 设置底部连续轻点版本信息 5 次，显示开发者选项。
+
+完全退出并重启 LC，进入应用页，长按右下角最下方的按钮打开 LCPlus 设置。通过 UIAddOns 安装的用户也可以点「插件管理」中的 LCPlus 名称。
 
 ## 项目截图
 
@@ -42,6 +44,7 @@ LCPlus 是一款仅适用于 **LiveContainer 3.8.18 及以上版本** 的 iOS �
 | 下方按钮 | 轻点 | 长按 |
 | --- | --- | --- |
 | 齿轮 | 打开 LCPlus 设置 | 打开 LCPlus 设置 |
+| 列表（3.8.16） | 切换到 LC 原生列表 | 打开 LCPlus 设置 |
 | 四宫格 | 切换到 LC 原生网格 | 打开 LCPlus 设置 |
 | 九宫格 | 返回 LCPlus 网格 | 打开 LCPlus 设置 |
 
@@ -49,11 +52,11 @@ LCPlus 是一款仅适用于 **LiveContainer 3.8.18 及以上版本** 的 iOS �
 
 ### 整理主屏幕和文件夹
 
-1. 在 LCPlus 网格中，点应用页右上角的布局按钮，选择跟随 LC 网格顺序、名称升序、名称降序、最近打开、安装时间或自订。点「自订」进入整理窗口。
-2. 按住 App 或文件夹拖到目标位置。要跨页移动，将图标拖到屏幕左边缘或右边缘，稍停片刻，翻页后再松手。
+1. 在 LCPlus 网格中，点右上角的上下箭头（3.8.16 使用原生排序菜单），选择跟随 LC 网格顺序、名称升序、名称降序、最近打开、安装时间或自订。点「自订」进入整理窗口。
+2. 按住 App 或文件夹拖到目标位置。要跨页移动，将图标拖到屏幕左边缘或右边缘，稍停片刻，翻页后移回页面内再松手。要连续跨页，每翻一页后先离开边缘，再拖回边缘。
 3. 点「完成」退出整理。切换排序方式后，再点「自订」可恢复自己的分页和文件夹。
 
-在主 LC 中点四宫格切回原生网格时，LCPlus 会更新 LC 的应用顺序。文件夹在原位置展开，成员按文件夹内的顺序连续排列。安装进行中会跳过同步。
+在 3.8.18+ 主 LC 中点四宫格切回原生网格时，LCPlus 会更新 LC 的应用顺序。文件夹在原位置展开，成员按文件夹内的顺序连续排列。安装进行中会跳过同步。
 
 | 想做什么 | 操作 |
 | --- | --- |
@@ -91,7 +94,11 @@ LCPlus 是一款仅适用于 **LiveContainer 3.8.18 及以上版本** 的 iOS �
 
 **升级后只有 LC 原生网格，找不到插件设置？**
 
-LC 3.8.18 自带网格。请检查 `LCPlus.dylib` 是否直接位于 `Tweaks/UIAddOns/`，确认「插件管理」中的总开关和 LCPlus 开关均已开启，再完全退出并重启 LC。
+请对照安装表检查当前 LC 版本的加载目录和开关。3.8.16 升级后需调整文件位置并重新检查加载开关。
+
+**单任务打开 App 后没有侧边栏？**
+
+UIAddOns 只在 LC 主界面加载。3.8.18+ 需要单任务侧边栏时，请停用 UIAddOns 中的副本，改用上表中的全局模块方式。确认目标 App 允许加载模块，完全退出并重新打开 LC 和该 App。
 
 **点击液态边框没有反应？**
 
@@ -99,7 +106,7 @@ LC 3.8.18 自带网格。请检查 `LCPlus.dylib` 是否直接位于 `Tweaks/UIA
 
 **右上角的布局按钮打开了 LC 原生编辑界面？**
 
-轻点右下角的九宫格按钮回到 LCPlus 网格，再点右上角布局按钮。
+轻点右下角的九宫格按钮回到 LCPlus 网格，再点右上角的上下箭头。
 
 ## 实现与上游仓库
 
