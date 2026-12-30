@@ -112,13 +112,13 @@ static BOOL LGNewer(LGSourceVersion *a, LGSourceVersion *b) {
     return !b || LGCompareRelease(a.version, a.buildVersion, b.version, b.buildVersion) == NSOrderedDescending;
 }
 
-NSArray<LGSourceApp *> *LGMergeSources(NSArray<LGSourceApp *> *collected) {
+NSDictionary<NSString *, LGSourceApp *> *LGMergeSources(NSArray<LGSourceApp *> *collected) {
     NSMutableDictionary<NSString *, LGSourceApp *> *byID = [NSMutableDictionary new];
     for (LGSourceApp *item in collected) {
         if (item.bundleId.length && LGNewer(item.latestVersion, byID[item.bundleId].latestVersion))
             byID[item.bundleId] = item;
     }
-    return byID.allValues;
+    return byID;
 }
 
 static NSString *LGSourceText(id value) {
@@ -245,6 +245,7 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
     if (rawSources.count == 0) {
         self.loading = NO;
         self.apps = @[];
+        self.appsByBundle = @{};
         self.errors = @[@"请先在 LiveContainer 的 Sources 页面添加 AltStore / SideStore 源"];
         [[NSNotificationCenter defaultCenter] postNotificationName:LGSourceManagerDidUpdateNotification object:self];
         return;
@@ -310,11 +311,13 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
         NSMutableArray *collected = [NSMutableArray new];
         for (NSUInteger i = 0; i < rawSources.count; i++)
             if (batches[@(i)]) [collected addObjectsFromArray:batches[@(i)]];
-        NSArray *apps = [LGMergeSources(collected) sortedArrayUsingComparator:^NSComparisonResult(LGSourceApp *a, LGSourceApp *b) {
+        NSDictionary *index = LGMergeSources(collected);
+        NSArray *apps = [index.allValues sortedArrayUsingComparator:^NSComparisonResult(LGSourceApp *a, LGSourceApp *b) {
             NSComparisonResult order = [a.name localizedCaseInsensitiveCompare:b.name];
             return order == NSOrderedSame ? [a.bundleId compare:b.bundleId] : order;
         }];
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.appsByBundle = index;
             self.apps = apps;
             self.errors = errors;
             self.loading = NO;

@@ -437,10 +437,11 @@ static BOOL LCCommitConfig(BOOL notify, void (^edit)(NSMutableDictionary *)) {
     return LCWriteConfig(notify, NO, edit);
 }
 
-static BOOL LCResetSharedSettings(void) {
+static BOOL LCReplaceSharedSettings(NSDictionary *saved) {
     // Guest sandboxes can still carry standalone LCPlus or LCSwitcher defaults.
     // A durable marker prevents stale values from being imported again.
-    return LCWriteConfig(NO, YES, ^(NSMutableDictionary *config) {
+    return LCWriteConfig(saved != nil, YES, ^(NSMutableDictionary *config) {
+        if (saved) [config addEntriesFromDictionary:saved];
         config[@"skipLegacyImport"] = @YES;
     });
 }
@@ -3084,7 +3085,7 @@ static BOOL LGBackupFilesValid(NSDictionary *files, NSSet *icons, NSURL *support
     // of the restored pages on the next refresh.
     NSUserDefaults *lcSort = LGSortStore();
     NSString *sortType = [lcSort stringForKey:@"LCAppSortType"];
-    if (sortType.length) payload[@"lcAppSortType"] = sortType;
+    payload[@"lcAppSortType"] = LGValidatedSort(sortType);
     return payload;
 }
 - (void)exportBackup {
@@ -3113,10 +3114,13 @@ static BOOL LGBackupFilesValid(NSDictionary *files, NSSet *icons, NSURL *support
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
-    if (!url || ![url startAccessingSecurityScopedResource]) return;
+    if (!url) return;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
     NSDictionary *payload = [NSDictionary dictionaryWithContentsOfURL:url];
-    [url stopAccessingSecurityScopedResource];
-    if (![payload[@"format"] isEqual:@"LCPlusBackup"] || ![payload[@"defaults"] isKindOfClass:NSDictionary.class]) {
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    NSDictionary *shared = payload[@"shared"];
+    if (![payload[@"format"] isEqual:@"LCPlusBackup"] || ![payload[@"defaults"] isKindOfClass:NSDictionary.class] ||
+        (shared && ![shared isKindOfClass:NSDictionary.class])) {
         [self showAlertTitle:@"恢复失败" message:@"这不是有效的 LCPlus 设置备份。"]; return;
     }
     // Restore is a replacement, not a merge. Leaving keys that are absent from
@@ -3148,19 +3152,23 @@ static BOOL LGBackupFilesValid(NSDictionary *files, NSSet *icons, NSURL *support
         [self showAlertTitle:@"恢复失败" message:error.localizedDescription];
         return;
     }
+    if (shared && !LCReplaceSharedSettings(shared)) {
+        [self showAlertTitle:@"恢复未完成" message:@"无法写入共享设置，图片可能已更新。请稍后重试。"];
+        return;
+    }
     for (NSString *key in LGGridPreferenceKeys()) {
         id value = savedDefaults[key];
         if (value) [NSUserDefaults.standardUserDefaults setObject:value forKey:key];
         else [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
     }
-    NSDictionary *shared = payload[@"shared"];
-    if ([shared isKindOfClass:NSDictionary.class]) LCSaveSharedConfigDict(shared);
     NSString *lcSortType = payload[@"lcAppSortType"];
     if ([lcSortType isKindOfClass:NSString.class] && [LGValidatedSort(lcSortType) isEqual:lcSortType]) {
         [LGSortStore() setObject:lcSortType forKey:@"LCAppSortType"];
     }
     // The normal grid refresh prunes unreferenced icons after these settings take effect.
     [s_tweakIconCache removeAllObjects];
+    [self readCurrentPreferences];
+    [self.tableView reloadData];
     LGNotifyPreferencesDidChange(@"restore");
     [self showAlertTitle:@"恢复完成" message:@"LCPlus 设置已恢复，网格顺序和文件夹会立即更新。"];
 }
@@ -3200,7 +3208,7 @@ static BOOL LGBackupFilesValid(NSDictionary *files, NSSet *icons, NSURL *support
     self.navigationItem.rightBarButtonItem.enabled = NO;
     BOOL previousModal = self.navigationController.modalInPresentation;
     self.navigationController.modalInPresentation = YES;
-    BOOL saved = !reset || LCResetSharedSettings();
+    BOOL saved = !reset || LCReplaceSharedSettings(nil);
     [s_tweakIconCache removeAllObjects];
     LCClearMetadataCache();
     LCInvalidateSharedConfigCache();
@@ -3578,8 +3586,6 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
 @property (nonatomic, strong) NSMutableSet<NSString *> *closingUUIDs;
 
 @property (nonatomic, assign) BOOL isDrawerOpen;
-@property (nonatomic, assign) BOOL isBeadPinnedRight;
-@property (nonatomic, assign) CGFloat beadCenterYRatio;
 
 - (UIView *)resolveHitTestAtPoint:(CGPoint)point inWindow:(UIWindow *)window withEvent:(UIEvent *)event;
 - (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated;
@@ -3635,6 +3641,8 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
 }
 
 @implementation LCPlusOverlayController {
+    BOOL _isBeadPinnedRight;
+    CGFloat _beadCenterYRatio;
     UIView *_edgeSwipeView;
     NSString *_sharedSidebarStyle;
     CGFloat _edgeOriginRatio;
@@ -3921,16 +3929,15 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     CGFloat safeBottom = insets.bottom > 0 ? insets.bottom : 34.0;
     CGFloat beadW = 30.0;
     CGFloat beadH = 96.0;
-    CGFloat edgeInset = 0.0;
     CGFloat usableHeight = MAX(size.height - safeTop - safeBottom - beadH, 1.0);
 
     CGFloat targetY = safeTop + usableHeight * _beadCenterYRatio;
-    CGFloat targetX = _isBeadPinnedRight ? (size.width - beadW - edgeInset) : edgeInset;
+    CGFloat targetX = _isBeadPinnedRight ? size.width - beadW / 2 : beadW / 2;
 
     self.beadView.isPinnedRight = _isBeadPinnedRight;
     if (!self.beadView.movingBead) {
         self.beadView.bounds = CGRectMake(0, 0, beadW, beadH);
-        self.beadView.center = CGPointMake(targetX + beadW / 2, targetY + beadH / 2);
+        self.beadView.center = CGPointMake(targetX, targetY + beadH / 2);
     }
 
     CGFloat edgeW = 24.0;
@@ -3951,7 +3958,6 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     CGFloat safeBottom = insets.bottom > 0 ? insets.bottom : 34.0;
     CGFloat beadW = 30.0;
     CGFloat beadH = 96.0;
-    CGFloat edgeInset = 0.0;
     CGFloat usableHeight = MAX(size.height - safeTop - safeBottom - beadH, 1.0);
 
     CGFloat clampedY = MIN(MAX(center.y, safeTop + beadH / 2.0), size.height - safeBottom - beadH / 2.0);
@@ -3962,14 +3968,13 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     self.beadView.isPinnedRight = _isBeadPinnedRight;
     [self.beadView layoutIfNeeded];
 
-    CGFloat targetX = _isBeadPinnedRight ? (size.width - beadW - edgeInset) : edgeInset;
-    CGFloat targetY = clampedY - beadH / 2.0;
+    CGFloat targetX = _isBeadPinnedRight ? size.width - beadW / 2 : beadW / 2;
 
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.32 delay:0
         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction |
                 UIViewAnimationOptionCurveEaseInOut animations:^{
-        weakSelf.beadView.center = CGPointMake(targetX + beadW / 2, targetY + beadH / 2);
+        weakSelf.beadView.center = CGPointMake(targetX, clampedY);
     } completion:nil];
     // Saving posts a synchronous layout notification. Set the animation target first.
     [self saveBeadPosition];
@@ -4554,7 +4559,8 @@ static UIWindow *LCSidebarHostWindow(void) {
             ? LGAppKey(record.shared, plist[@"CFBundleIdentifier"], item) : nil;
         id custom = key ? customizations[key] : nil;
         if (![custom isKindOfClass:NSDictionary.class]) custom = nil;
-        if (LGValidCustomName(custom[@"name"])) name = custom[@"name"];
+        NSString *override = custom[@"name"];
+        if (LGValidCustomName(override)) name = override;
         NSURL *customURL = LGIconURLUnderSupport(support, custom[@"icon"]);
         // Custom icons get a new UUID filename on every edit.
         UIImage *icon = customURL ? [s_tweakIconCache objectForKey:customURL.path] : nil;
@@ -4565,7 +4571,7 @@ static UIWindow *LCSidebarHostWindow(void) {
         }
         if (!icon) icon = [self extractAppIconFromAppPath:fullPath plist:plist];
 
-        LCPlusAppInfo *info = [[LCPlusAppInfo alloc] initWithName:name
+        LCPlusAppInfo *info = [[LCPlusAppInfo alloc] initWithName:name ?: item ?: @""
                                                                     folderName:item
                                                                       dataUUID:dataUUID
                                                                           icon:icon
@@ -4799,6 +4805,21 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
     return nil;
 }
 
+static void LCActivateGuestWindow(UIViewController *vc) {
+    id manager = LGGet(LCFindHostClass(@"PiPManager"), @"shared");
+    SEL contains = NSSelectorFromString(@"isPiPWithDecoratedVC:");
+    SEL stop = NSSelectorFromString(@"stopPiP");
+    if ([manager respondsToSelector:contains] && [manager respondsToSelector:stop] &&
+        ((BOOL (*)(id, SEL, id))objc_msgSend)(manager, contains, vc)) {
+        ((void (*)(id, SEL))objc_msgSend)(manager, stop);
+    }
+    vc.view.hidden = NO;
+    vc.view.alpha = 1;
+    vc.view.transform = CGAffineTransformIdentity;
+    [vc.view.superview bringSubviewToFront:vc.view];
+    [[LCPlus sharedManager] ensureWindowAttached];
+}
+
 + (BOOL)bringRunningGuestToFrontWithDataUUID:(NSString *)dataUUID {
     UIViewController *vc = LCFindRunningDecoratedSceneVC(dataUUID);
     if (!vc) {
@@ -4814,22 +4835,7 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
         return YES;
     }
 
-    Class pipCls = LCFindHostClass(@"PiPManager");
-    if ([LCPictureInPictureManager sharedManager].hostPiPManagerLoaded &&
-        pipCls && [pipCls respondsToSelector:NSSelectorFromString(@"shared")]) {
-        id pipMgr = [pipCls valueForKey:@"shared"];
-        SEL isPiPDecSel = NSSelectorFromString(@"isPiPWithDecoratedVC:");
-        if ([pipMgr respondsToSelector:isPiPDecSel]) {
-            BOOL inPiP = ((BOOL (*)(id, SEL, id))objc_msgSend)(pipMgr, isPiPDecSel, vc);
-            if (inPiP) [pipMgr performSelector:NSSelectorFromString(@"stopPiP")];
-        }
-    }
-    vc.view.hidden = NO;
-    vc.view.alpha = 1.0;
-    vc.view.transform = CGAffineTransformIdentity;
-    [vc.view.superview bringSubviewToFront:vc.view];
-    LCPlus *mgr = [LCPlus sharedManager];
-    [mgr ensureWindowAttached];
+    LCActivateGuestWindow(vc);
     return YES;
 }
 
@@ -4917,20 +4923,7 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
                                                 return;
                                             }
                                             // 在后台或被遮挡：点击切回前台并置顶
-                                            Class pipCls = LCFindHostClass(@"PiPManager");
-                                            if (pipCls && [pipCls respondsToSelector:@selector(shared)]) {
-                                                id pipMgr = [pipCls valueForKey:@"shared"];
-                                                SEL isPiPDecSel = NSSelectorFromString(@"isPiPWithDecoratedVC:");
-                                                if ([pipMgr respondsToSelector:isPiPDecSel]) {
-                                                    BOOL inPiP = ((BOOL (*)(id, SEL, id))objc_msgSend)(pipMgr, isPiPDecSel, vc);
-                                                    if (inPiP) [pipMgr performSelector:NSSelectorFromString(@"stopPiP")];
-                                                }
-                                            }
-                                            vc.view.hidden = NO;
-                                            vc.view.alpha = 1.0;
-                                            vc.view.transform = CGAffineTransformIdentity;
-                                            [vc.view.superview bringSubviewToFront:vc.view];
-                                            [[LCPlus sharedManager] ensureWindowAttached];
+                                            LCActivateGuestWindow(vc);
                                             return;
                                         }
                                     } @catch (__unused NSException *e) {}
@@ -5110,10 +5103,38 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
 
 // MARK: - 调度交接重启至新应用
 
++ (void)finishGuestAfterMilliseconds:(int64_t)delay {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        NSString *docs = [self realHostDocumentsDirectory];
+        if (docs.length) {
+            NSString *flag = [docs stringByAppendingPathComponent:@"container_launch_in_progress.flag"];
+            [NSFileManager.defaultManager removeItemAtPath:flag error:nil];
+        }
+        kill(getpid(), SIGKILL);
+    });
+}
+
 + (void)dispatchSwitchToApp:(NSString *)folderName dataUUID:(NSString *)dataUUID {
     Class sharedUtils = NSClassFromString(@"LCSharedUtils");
 
-    // 1. 获取宿主支持的有效 URL Scheme
+    NSString *primaryScheme = @"livecontainer";
+    // 通过 LiveContainer 原生启动 URL 唤醒目标客态。
+    NSURL *primaryLaunchURL = LCGuestLaunchURL(primaryScheme, folderName, dataUUID, YES);
+    NSString *primaryUrlStr = primaryLaunchURL.absoluteString ?: @"";
+
+    NSLog(@"[LCPlus] 🚀 正在执行应用切入调度: target=%@, URL=%@", folderName, primaryUrlStr);
+
+    // 核心通道 1：调用 LiveContainer 原生 launchToGuestAppWithURL: (由官方库完成参数解析、写入配置与冷启动接管)
+    SEL launchWithURLSel = NSSelectorFromString(@"launchToGuestAppWithURL:");
+    if (sharedUtils && [sharedUtils respondsToSelector:launchWithURLSel]) {
+        BOOL ok = ((BOOL (*)(id, SEL, id))[sharedUtils methodForSelector:launchWithURLSel])(sharedUtils, launchWithURLSel, primaryLaunchURL);
+        if (ok) {
+            NSLog(@"[LCPlus] ✅ LCSharedUtils launchToGuestAppWithURL 调度成功");
+            [self finishGuestAfterMilliseconds:150];
+            return;
+        }
+    }
+
     NSMutableArray<NSString *> *schemes = [NSMutableArray array];
     if (sharedUtils && [sharedUtils respondsToSelector:NSSelectorFromString(@"lcUrlSchemes")]) {
         NSArray *lcSchemes = [sharedUtils performSelector:NSSelectorFromString(@"lcUrlSchemes")];
@@ -5126,45 +5147,6 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
         }
     }
     if (![schemes containsObject:@"livecontainer"]) [schemes addObject:@"livecontainer"];
-
-    NSString *primaryScheme = @"livecontainer";
-    // 通过 LiveContainer 原生启动 URL 唤醒目标客态。
-    NSURL *primaryLaunchURL = LCGuestLaunchURL(primaryScheme, folderName, dataUUID, YES);
-    NSString *primaryUrlStr = primaryLaunchURL.absoluteString ?: @"";
-
-    NSLog(@"[LCPlus] 🚀 正在执行应用切入调度: target=%@, URL=%@", folderName, primaryUrlStr);
-
-    void (^terminateCurrentGuest)(void) = ^{
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            NSString *docs = [self realHostDocumentsDirectory];
-            if (docs.length) {
-                NSString *flag = [docs stringByAppendingPathComponent:@"container_launch_in_progress.flag"];
-                [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
-            }
-#if defined(__arm64__)
-            __asm__ __volatile__ (
-                "mov x0, #31\n"
-                "mov x16, #26\n"
-                "svc #0x80"
-            );
-#endif
-            kill(getpid(), SIGKILL);
-        });
-    };
-
-    // 核心通道 1：调用 LiveContainer 原生 launchToGuestAppWithURL: (由官方库完成参数解析、写入配置与冷启动接管)
-    SEL launchWithURLSel = NSSelectorFromString(@"launchToGuestAppWithURL:");
-    if (sharedUtils && [sharedUtils respondsToSelector:launchWithURLSel]) {
-        BOOL ok = ((BOOL (*)(id, SEL, id))[sharedUtils methodForSelector:launchWithURLSel])(sharedUtils, launchWithURLSel, primaryLaunchURL);
-        if (ok) {
-            NSLog(@"[LCPlus] ✅ LCSharedUtils launchToGuestAppWithURL 调度成功");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                terminateCurrentGuest();
-            });
-            return;
-        }
-    }
 
     // 核心通道 2：UIApplication openURL 触发 livecontainer-launch Scheme 唤醒
     UIApplication *app = [UIApplication sharedApplication];
@@ -5194,9 +5176,7 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
             typedef void (*OpenAppFunc)(id, SEL, NSString *, id, void (^)(BOOL, NSError *));
             OpenAppFunc openFunc = (OpenAppFunc)[workspace methodForSelector:openSel];
             openFunc(workspace, openSel, bundleId, config, ^(BOOL ok, NSError *err) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    terminateCurrentGuest();
-                });
+                [self finishGuestAfterMilliseconds:150];
             });
         }
     }
@@ -5207,9 +5187,7 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
         ((BOOL (*)(id, SEL, NSUInteger))[sharedUtils methodForSelector:classicSel])(sharedUtils, classicSel, 0);
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        terminateCurrentGuest();
-    });
+    [self finishGuestAfterMilliseconds:350];
 }
 
 // MARK: - 调度安全返回宿主主页
@@ -5217,34 +5195,13 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
 + (void)dispatchReturnHome {
     [self clearLaunchSelectionFromHost];
 
-    void (^terminateCurrentGuest)(void) = ^{
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            NSString *docs = [self realHostDocumentsDirectory];
-            if (docs.length) {
-                NSString *flag = [docs stringByAppendingPathComponent:@"container_launch_in_progress.flag"];
-                [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
-            }
-#if defined(__arm64__)
-            __asm__ __volatile__ (
-                "mov x0, #31\n"
-                "mov x16, #26\n"
-                "svc #0x80"
-            );
-#endif
-            kill(getpid(), SIGKILL);
-        });
-    };
-
     Class sharedUtils = NSClassFromString(@"LCSharedUtils");
     SEL classicSel = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
     if (sharedUtils && [sharedUtils respondsToSelector:classicSel]) {
         BOOL ok = ((BOOL (*)(id, SEL, NSUInteger))[sharedUtils methodForSelector:classicSel])(sharedUtils, classicSel, 0);
         if (ok) {
             NSLog(@"[LCPlus] ✅ 返回宿主：LCSharedUtils launchToGuestAppWithClassicMode 调度成功");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                terminateCurrentGuest();
-            });
+            [self finishGuestAfterMilliseconds:150];
             return;
         }
     }
@@ -5255,9 +5212,7 @@ static UIViewController *LCFindRunningAppSceneVC(NSString *dataUUID) {
         [app openURL:url options:@{} completionHandler:nil];
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        terminateCurrentGuest();
-    });
+    [self finishGuestAfterMilliseconds:350];
 }
 
 // MARK: - 真实环境路径推导与沙盒探测
@@ -7567,7 +7522,7 @@ static UIView *LGRunningLight(CGFloat size) {
 
 #pragma mark - 应用源与更新列表
 
-static NSCache<NSString *, UIImage *> *sLGSourceIcons;
+
 @interface LGUpdateListController : UITableViewController <UISearchResultsUpdating>
 @property(nonatomic, copy) void (^onInstall)(LGSourceApp *app);
 @property(nonatomic, copy) NSArray<LGSourceApp *> *filteredApps;
@@ -7589,7 +7544,7 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
         if (!list) return;
         [list->_iconRequests removeObject:url];
         if (!image) return;
-        [sLGSourceIcons setObject:image forKey:url.absoluteString];
+        [LGSourceIcons() setObject:image forKey:url.absoluteString];
         for (NSIndexPath *path in list.tableView.indexPathsForVisibleRows) {
             if ((NSUInteger)path.row >= list.filteredApps.count || ![list.filteredApps[path.row].iconURL isEqual:url]) continue;
             UITableViewCell *cell = [list.tableView cellForRowAtIndexPath:path];
@@ -7604,10 +7559,6 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
     [super viewDidLoad];
     self.title = @"应用源与更新";
     self.definesPresentationContext = YES;
-    if (!sLGSourceIcons) {
-        sLGSourceIcons = [NSCache new];
-        sLGSourceIcons.countLimit = 120;
-    }
     _iconRequests = [NSMutableSet new];
     self.tableView.estimatedRowHeight = 78;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
@@ -7619,15 +7570,13 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
     self.navigationItem.searchController = search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeTapped)];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshSources)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshSources:)];
     [self configureSourceSort];
     self.refreshControl = [UIRefreshControl new];
-    [self.refreshControl addTarget:self action:@selector(refreshSources) forControlEvents:UIControlEventValueChanged];
+    [self.refreshControl addTarget:self action:@selector(refreshSources:) forControlEvents:UIControlEventValueChanged];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesDidUpdate:) name:LGSourceManagerDidUpdateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hiddenVisibilityChanged:) name:LGHiddenVisibilityChanged object:nil];
-    if (!self.installedByBundleId) [self reloadInstalled];
-    [self applyFilter];
-    [self refreshSources];
+    [self refreshSources:nil];
 }
 
 - (void)dealloc {
@@ -7660,9 +7609,11 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
     self.navigationItem.rightBarButtonItems = @[self.navigationItem.rightBarButtonItem, sort];
 }
 
-- (void)refreshSources {
+- (void)refreshSources:(id)sender {
+    if (sender || !self.installedByBundleId) [self reloadInstalled];
     self.navigationItem.rightBarButtonItem.enabled = NO;
     [LGSourceManager.shared refresh];
+    if (LGSourceManager.shared.loading) [self applyFilter];
 }
 
 - (void)hiddenVisibilityChanged:(NSNotification *)notification {
@@ -7714,7 +7665,6 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
 - (void)sourcesDidUpdate:(NSNotification *)notification {
     self.navigationItem.rightBarButtonItem.enabled = YES;
     [self.refreshControl endRefreshing];
-    [self reloadInstalled];
     [self applyFilter];
 }
 
@@ -7762,7 +7712,7 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
         NSString *date = [NSDateFormatter localizedStringFromDate:app.latestVersion.published dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterNoStyle];
         content.secondaryText = [NSString stringWithFormat:@"%@ · %@", date, content.secondaryText];
     }
-    UIImage *image = app.iconURL ? [sLGSourceIcons objectForKey:app.iconURL.absoluteString] : nil;
+    UIImage *image = app.iconURL ? [LGSourceIcons() objectForKey:app.iconURL.absoluteString] : nil;
     content.image = image ?: [UIImage systemImageNamed:@"app.fill"];
     content.imageProperties.maximumSize = CGSizeMake(44, 44);
     content.imageProperties.reservedLayoutSize = CGSizeMake(44, 44);
@@ -7785,7 +7735,6 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
     LGEntry *installed = self.installedByBundleId[app.bundleId];
     LGSourceDetail *detail = [LGSourceDetail new];
     detail.app = app;
-    if (app.iconURL) detail.icon = [sLGSourceIcons objectForKey:app.iconURL.absoluteString];
     detail.installed = installed != nil;
     detail.installedVersion = installed.version;
     detail.installedBuild = installed.buildVersion;
@@ -7823,6 +7772,7 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
     if ((self = [super initWithFrame:frame])) {
         _icon = [UIImageView new];
         _icon.contentMode = UIViewContentModeScaleAspectFit;
+        _icon.backgroundColor = UIColor.tertiarySystemFillColor;
         _icon.clipsToBounds = YES;
         _icon.layer.cornerCurve = kCACornerCurveContinuous;
         _label = [UILabel new];
@@ -7913,15 +7863,9 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
     self.onClose = nil;
     self.contentView.alpha = 1;
     [self.contentView.layer removeAnimationForKey:@"lg.arrange"];
-    [self.contentView.layer removeAnimationForKey:@"lg.drop"];
-    [self.layer removeAnimationForKey:@"lg.reorder"];
     [self.icon.layer removeAllAnimations];
     self.icon.hidden = NO;
-    self.miniKeys = nil;
-    for (UIImageView *view in self.miniViews) [view removeFromSuperview];
-    self.miniViews = nil;
     self.representedEntryKey = nil;
-    self.requestedIconKey = nil;
     [self lgShowPlaceholder];
 }
 // A standalone cell retains the actual images even after UIKit recycles the source.
@@ -7996,6 +7940,12 @@ static NSCache<NSString *, UIImage *> *sLGSourceIcons;
     }
 }
 - (void)lgShowPlaceholder {
+    [self.contentView.layer removeAnimationForKey:@"lg.drop"];
+    [self.layer removeAnimationForKey:@"lg.reorder"];
+    for (UIImageView *view in self.miniViews) [view removeFromSuperview];
+    self.miniViews = nil;
+    self.miniKeys = nil;
+    self.requestedIconKey = nil;
     [self.icon.layer removeAnimationForKey:@"lg.icon.contents"];
     self.icon.image = nil;
     self.icon.backgroundColor = UIColor.tertiarySystemFillColor;
@@ -8540,9 +8490,8 @@ static void LGObserveImport(NSProgress *progress);
             }
         }
         [self lgEnsureNavGuard];
-        CFTimeInterval runningNow = CFAbsoluteTimeGetCurrent();
-        if (runningNow - self.lastRunningCheck > 1.0) {
-            self.lastRunningCheck = runningNow;
+        if (now - self.lastRunningCheck > 1.0) {
+            self.lastRunningCheck = now;
             [self lgRefreshRunningBadges];
         }
     }
@@ -9028,15 +8977,16 @@ static void LGObserveImport(NSProgress *progress);
 }
 
 - (void)lgRefreshUpdateState {
-    NSMutableDictionary<NSString *, LGSourceApp *> *byBundle = [NSMutableDictionary dictionary];
-    for (LGSourceApp *app in [LGSourceManager shared].apps) {
-        if (app.bundleId.length) byBundle[app.bundleId] = app;
+    NSDictionary *byBundle = LGSourceManager.shared.appsByBundle;
+    if (!byBundle.count) {
+        self.updatesByEntryKey = nil;
+        [self lgRefreshVisibleUpdates];
+        return;
     }
     NSMutableDictionary<NSString *, LGSourceApp *> *updates = [NSMutableDictionary dictionary];
     for (LGEntry *entry in self.entries) {
         if (!entry.bundleId.length) continue;
         LGSourceApp *source = byBundle[entry.bundleId];
-        if (!source) continue;
         if (LGSourceHasUpdateForEntry(source, entry)) {
             updates[LGCustomizationKey(entry)] = source;
         }
@@ -9194,11 +9144,11 @@ static void LGObserveImport(NSProgress *progress);
         [self lgAddPendingApp:app];
         LGEntry *pending = self.pendingInstall;
         NSURL *url = app.iconURL;
-        if (url && ![sLGSourceIcons objectForKey:url.absoluteString]) {
+        if (url && ![LGSourceIcons() objectForKey:url.absoluteString]) {
             __weak typeof(self) weakGrid = self;
             LGLoadSourceImage(url, 240, ^(UIImage *image) {
                 if (!image || weakGrid.pendingInstall != pending) return;
-                [sLGSourceIcons setObject:image forKey:url.absoluteString];
+                [LGSourceIcons() setObject:image forKey:url.absoluteString];
                 [weakGrid lgRefreshPendingCell:pending];
             });
         }
@@ -9239,7 +9189,7 @@ static void LGObserveImport(NSProgress *progress);
 - (UIImage *)pendingIcon {
     if (self.importIcon) return self.importIcon;
     NSString *url = self.installTarget.iconURL.absoluteString;
-    return (url ? [sLGSourceIcons objectForKey:url] : nil) ?: [UIImage systemImageNamed:@"app.fill"];
+    return (url ? [LGSourceIcons() objectForKey:url] : nil) ?: [UIImage systemImageNamed:@"app.fill"];
 }
 
 - (void)lgBindRing:(LGCell *)cell entry:(LGEntry *)entry {
@@ -10034,12 +9984,7 @@ static void LGObserveImport(NSProgress *progress);
 - (void)configureIconForEntry:(LGEntry *)entry cell:(LGCell *)cell {
     NSString *identity = LGCustomizationKey(entry);
     if (![cell.representedEntryKey isEqual:identity]) {
-        [cell.layer removeAnimationForKey:@"lg.reorder"];
-        [cell.contentView.layer removeAnimationForKey:@"lg.drop"];
-        for (UIImageView *mini in cell.miniViews) [mini removeFromSuperview];
-        cell.miniViews = nil;
-        cell.miniKeys = nil;
-        [cell lgShowPlaceholder];
+        if (cell.representedEntryKey) [cell lgShowPlaceholder];
         cell.representedEntryKey = identity;
     }
     if (!entry.url && !entry.groupID) {
@@ -10051,8 +9996,8 @@ static void LGObserveImport(NSProgress *progress);
         cell.requestedIconKey = nil;
         cell.icon.backgroundColor = LGFolderSurface();
         cell.icon.image = nil;
-        NSMutableDictionary *previous = [NSMutableDictionary new];
-        [cell keepImagesIn:previous];
+        NSMutableDictionary *previous = cell.miniViews.count ? [NSMutableDictionary new] : nil;
+        if (previous) [cell keepImagesIn:previous];
         NSMutableArray *keys = [NSMutableArray new], *views = [NSMutableArray new];
         NSString *context = [self iconRenderingContext];
         for (NSUInteger i=0; i<MIN(9,entry.members.count); i++) {
@@ -11855,13 +11800,17 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
     static char boundKey, editKey;
     if (self.hasNativeGrid) {
         NSArray<UIBarButtonItem *> *buttons = item.rightBarButtonItems;
-        NSString *label = [LGGet(NSUserDefaults.class, @"lcMainBundle") localizedStringForKey:@"lc.appList.editLayout" value:nil table:nil];
-        NSUInteger index = [buttons indexOfObjectPassingTest:^BOOL(UIBarButtonItem *button, NSUInteger idx, BOOL *stop) {
-            if (objc_getAssociatedObject(button, &editKey)) return YES;
-            if (self.nativeMode) return NO;
-            return LGEditLayoutTitle(button.accessibilityLabel, label) || LGEditLayoutTitle(button.primaryAction.title, label);
-        }];
-        if (!buttons.count || index == NSNotFound) return;
+        NSString *label = nil;
+        NSUInteger index = 0;
+        for (UIBarButtonItem *candidate in buttons) {
+            if (objc_getAssociatedObject(candidate, &editKey)) break;
+            if (!self.nativeMode) {
+                if (!label) label = [LGGet(NSUserDefaults.class, @"lcMainBundle") localizedStringForKey:@"lc.appList.editLayout" value:nil table:nil];
+                if (LGEditLayoutTitle(candidate.accessibilityLabel, label) || LGEditLayoutTitle(candidate.primaryAction.title, label)) break;
+            }
+            index++;
+        }
+        if (index == buttons.count) return;
         UIBarButtonItem *button = buttons[index];
         UIBarButtonItem *original = objc_getAssociatedObject(button, &editKey);
         if (self.nativeMode) {
@@ -11893,8 +11842,10 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
             button.menu = menu;
         } else {
             // Never share a primary action with LC's native edit mode.
-            UIBarButtonItem *sort = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"arrow.up.arrow.down"]
-                                                                    menu:menu];
+            UIImage *image = button.image ?: [UIImage systemImageNamed:@"square.grid.2x2"];
+            UIBarButtonItem *sort = [[UIBarButtonItem alloc] initWithImage:image menu:menu];
+            sort.style = button.style;
+            sort.tintColor = button.tintColor;
             sort.accessibilityLabel = @"LCPlus 排序与布局";
             objc_setAssociatedObject(sort, &editKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(sort, &boundKey, self.menuBindingID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -13460,7 +13411,7 @@ void LGClearPluginStorage(BOOL reset, void (^completion)(BOOL)) {
     LGResetGridDefaults(NSUserDefaults.standardUserDefaults, reset);
     LGRunningGuestDisplayCacheInvalidate();
     [LGNativeIcons removeAllObjects];
-    [sLGSourceIcons removeAllObjects];
+    [LGSourceIcons() removeAllObjects];
     if (reset) {
         LGSessionSpaceID = nil;
         LGSessionNativeMode = NO;

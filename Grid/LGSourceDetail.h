@@ -1,12 +1,14 @@
 #import <UIKit/UIKit.h>
 #import "LGSourceManager.h"
 
+FOUNDATION_EXPORT NSCache<NSString *, UIImage *> *LGSourceIcons(void);
+
 // Decodes a bounded thumbnail off the main thread and completes on the main queue.
 FOUNDATION_EXPORT NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^completion)(UIImage *));
 
 @interface LGSourceDetail : UIViewController
 @property(nonatomic, strong) LGSourceApp *app;
-@property(nonatomic, strong) UIImage *icon;
+
 @property(nonatomic, copy) NSString *installedVersion;
 @property(nonatomic, copy) NSString *installedBuild;
 @property(nonatomic) BOOL installed;

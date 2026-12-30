@@ -39,6 +39,16 @@ static UIImage *LGSourceThumbnail(NSData *data, NSInteger pixels) {
     return image;
 }
 
+// Accessed on the main queue by the list, detail and install preview.
+NSCache<NSString *, UIImage *> *LGSourceIcons(void) {
+    static NSCache *icons;
+    if (!icons) {
+        icons = [NSCache new];
+        icons.countLimit = 120;
+    }
+    return icons;
+}
+
 NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^completion)(UIImage *)) {
     void (^decode)(NSData *) = ^(NSData *data) {
         UIImage *image = LGSourceThumbnail(data, pixels);
@@ -72,6 +82,7 @@ NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^com
     __weak UIImageView *target = view;
     NSURLSessionDataTask *task = LGLoadSourceImage(url, pixels, ^(UIImage *image) {
         if (!image) return;
+        if (pixels == 240) [LGSourceIcons() setObject:image forKey:url.absoluteString];
         target.image = image;
         target.backgroundColor = UIColor.clearColor;
     });
@@ -152,7 +163,8 @@ NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^com
     ]];
     LGSourceApp *app = self.app;
     LGSourceVersion *release = app.latestVersion;
-    UIImageView *icon = [[UIImageView alloc] initWithImage:self.icon ?: [UIImage systemImageNamed:@"app.fill"]];
+    UIImage *cached = app.iconURL ? [LGSourceIcons() objectForKey:app.iconURL.absoluteString] : nil;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:cached ?: [UIImage systemImageNamed:@"app.fill"]];
     icon.tintColor = UIColor.secondaryLabelColor;
     icon.contentMode = UIViewContentModeScaleAspectFit;
     icon.layer.cornerRadius = 18;
@@ -160,7 +172,7 @@ NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^com
     icon.clipsToBounds = YES;
     [icon.widthAnchor constraintEqualToConstant:80].active = YES;
     [icon.heightAnchor constraintEqualToConstant:80].active = YES;
-    if (!self.icon) [self loadImage:app.iconURL into:icon maxPixels:240];
+    if (!cached) [self loadImage:app.iconURL into:icon maxPixels:240];
     UIStackView *names = LGVerticalStack(5);
     [names addArrangedSubview:LGDetailText(app.name, UIFontTextStyleTitle2, UIColor.labelColor)];
     if (app.developerName.length) [names addArrangedSubview:LGDetailText(app.developerName, UIFontTextStyleSubheadline, UIColor.secondaryLabelColor)];

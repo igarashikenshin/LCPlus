@@ -29,6 +29,7 @@ FOUNDATION_EXPORT NSUserDefaults *LGAppGroupDefaults(void);
 
 @interface LGSourceManager : NSObject
 @property(nonatomic, copy) NSArray<LGSourceApp *> *apps;
+@property(nonatomic, copy) NSDictionary<NSString *, LGSourceApp *> *appsByBundle;
 @property(nonatomic, copy) NSArray<NSString *> *errors;
 @property(nonatomic, assign) BOOL loading;
 @property(nonatomic, assign) BOOL hasConfiguredSources;
@@ -40,6 +41,6 @@ FOUNDATION_EXPORT NSComparisonResult LGCompareVersions(NSString *a, NSString *b)
 FOUNDATION_EXPORT NSURL *LGResolveURL(id raw, NSURL *baseURL);
 FOUNDATION_EXPORT NSComparisonResult LGCompareRelease(NSString *a, NSString *buildA, NSString *b, NSString *buildB);
 FOUNDATION_EXPORT NSString *LGBuildNumber(NSDictionary *json);
-FOUNDATION_EXPORT NSArray<LGSourceApp *> *LGMergeSources(NSArray<LGSourceApp *> *collected);
+FOUNDATION_EXPORT NSDictionary<NSString *, LGSourceApp *> *LGMergeSources(NSArray<LGSourceApp *> *collected);
 FOUNDATION_EXPORT LGSourceVersion *LGBestVersionForApp(NSDictionary *app, NSURL *baseURL);
 FOUNDATION_EXPORT NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError **outError);

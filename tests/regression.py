@@ -426,7 +426,7 @@ int main(int argc, const char **argv) {
                   @"空搜索结果清除分组计数");
         }
         a.latestVersion = LGBestVersionForApp(@{@"versions":@[first]},base);
-        LGSourceApp *ab = LGMergeSources(@[a,b]).firstObject, *ba = LGMergeSources(@[b,a]).firstObject;
+        LGSourceApp *ab = LGMergeSources(@[a,b])[a.bundleId], *ba = LGMergeSources(@[b,a])[a.bundleId];
         check(LGSourceHasUpdateForEntry(ab,installed) && LGSourceHasUpdateForEntry(ba,installed), [NSString stringWithFormat:@"跨源两种顺序分别选中 %@、%@",ab.latestVersion.buildVersion, ba.latestVersion.buildVersion]);
         NSDictionary *modern = @{@"bundleIdentifier":@"org.example.app", @"name":@"Example", @"developerName":@"Dev",
             @"subtitle":@"Subtitle", @"localizedDescription":@"Summary", @"versions":@[first,
@@ -524,7 +524,7 @@ int main(int argc, const char **argv) {
         check([LGResolveURL(@"//cdn.example.org/v.ipa",base).host isEqual:@"cdn.example.org"], @"跨域相对路径");
         check(LGResolveURL(@"/tmp/local.ipa",nil).isFileURL, @"本地源绝对路径");
         a.latestVersion = b.latestVersion;
-        check(LGMergeSources(@[a,b]).firstObject == a, @"完全同版优先第一个源");
+        check(LGMergeSources(@[a,b])[a.bundleId] == a, @"完全同版优先第一个源");
         installed.version = @"3.0";
         check(!LGSourceHasUpdateForEntry(a, installed), @"同 ID 新副本不显示降级更新");
         LGEntry *one = [LGEntry new], *two = [LGEntry new], *ten = [LGEntry new], *secret = [LGEntry new];
@@ -910,7 +910,7 @@ int main(int argc, const char **argv) {
             [fm fileExistsAtPath:custom.path] && [fm fileExistsAtPath:wall.path], @"清缓存保留自定义图标和背景");
         check(!store.values[LGTitleX] && store.values[LGColumns] && store.values[LGSpaces] &&
             store.values[LGLastAutomatic] && store.values[LGFolders] && store.values[LGFollowSort] && store.values[LGCustomizations] && store.values[@"LCPlus_ScreenScale_A"], @"仅清缓存保留个性化设置");
-        check(LCResetSharedSettings() && !store.values[@"LCPlus_ScreenScale_A"] &&
+        check(LCReplaceSharedSettings(nil) && !store.values[@"LCPlus_ScreenScale_A"] &&
             !store.values[@"LCSwitcher_ForceAutoRotate_B"] && !store.values[@"LCPlus_BeadCenterYRatio"] &&
             !store.values[LCPlusLegacySharedConfigUDKey] && ![fm fileExistsAtPath:LCSharedConfigLegacyPath()] &&
             !LCLoadSharedConfig()[@"screenScaleFolders"], @"清除共享配置与旧版偏好");
@@ -922,7 +922,11 @@ int main(int argc, const char **argv) {
         check(!store.values[LGLastAutomatic] && !store.values[LGManualPinned] && !store.values[LGManualOrigin] && !store.values[LGFolders] && !store.values[LGFollowSort] && !store.values[LGColumns] && !store.values[LGSpaces] && !store.values[LGCustomizations] &&
             store.values[@"LCAltStoreSourceURLs"] && store.values[@"LCCustomSortOrder"] && store.values[@"other"],
             @"重置后保留宿主应用源及原生排序");
-        check(LCResetSharedSettings() && LGClearGridFiles(root,root,YES), @"重复清理已删除的文件");
+        check(LCReplaceSharedSettings(@{@"collapsedOpacity":@0.6,@"beadPinnedRight":@YES}) &&
+              LCReplaceSharedSettings(@{@"collapsedOpacity":@0.4}) &&
+              !LCLoadSharedConfig()[@"beadPinnedRight"] && [LCLoadSharedConfig()[@"collapsedOpacity"] isEqual:@0.4],
+              @"恢复共享设置替换旧值，不保留备份中没有的选项");
+        check(LCReplaceSharedSettings(nil) && LGClearGridFiles(root,root,YES), @"重复清理已删除的文件");
     }
     printf("%d 项检查，%d 项失败\n", checks, failures);
     return failures ? 1 : 0;
