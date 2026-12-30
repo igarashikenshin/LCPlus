@@ -69,7 +69,7 @@ program = r"""
 """ + extract('static NSArray *LCSidebarGroups(', '// MARK: - 单任务悬浮微珠视图') + extract('static NSArray *LCBlockingSections(', '@interface LCPlusBlockedAppsViewController',core) + extract(
     'static BOOL LGIconRequestMatches(', '\n}',grid) + '\n}\n' + extract(
     'typedef NS_ENUM(NSInteger, LGImportState)', 'static NSString *LGTitle(void);') + extract(
-    'static NSString *LGValidatedSort(NSString *mode) {', 'static NSDictionary *LGSortPreferences(') + extract(
+    'static NSArray<NSString *> *LGAutomaticSortModes(void) {', 'static NSDictionary *LGSortPreferences(') + extract(
     'static NSUInteger LGSpaceIndex(', 'static NSUInteger LGCountHidden') + extract(
     'static BOOL LGSourceHasUpdateForEntry(', '#pragma mark - Final rendered icon cache') + r"""
 """ + extract('static NSUInteger LGNextTapCount(', 'static UIUserInterfaceStyle LGPreferredAppearance(') + r"""
@@ -645,6 +645,15 @@ int main(int argc, const char **argv) {
         check([LGAssignFolder(groups,k1,@"folder:gone",nil) isEqual:groups], @"失效的移动目标不会导致应用丢失归属");
         NSArray *manual = @[@{@"id":@"home",@"apps":@[k1,k2]},@{@"id":@"side",@"apps":@[k10]}];
         NSArray *withFolders = LGGridPages(manual,groups,nil);
+        NSMutableDictionary *flatPages = [NSMutableDictionary new];
+        LGFillPages(flatPages, withFolders, apps, LGFolderTiles(groups,apps));
+        NSArray *prior = @[two.nativeSortID,@"unseen",one.nativeSortID,ten.nativeSortID];
+        check([LGNativeOrderForPages(prior,withFolders,flatPages) isEqual:@[one.nativeSortID,@"unseen",ten.nativeSortID,two.nativeSortID]],
+              @"按文件夹顺序展开，保留其他实例的位置");
+        check(!LGNativeOrderForPages(@[@"dup",@"dup"],withFolders,flatPages), @"重复原生标识不写回");
+        secret.nativeSortID = @"unseen";
+        check([LGNativeOrderForPages(prior,manual,@{@"home":@[secret,one,two,ten]}) isEqual:@[one.nativeSortID,@"unseen",two.nativeSortID,ten.nativeSortID]],
+              @"回写原生排序跳过隐藏应用");
         NSArray *native = LGGridPages(withFolders,groups,apps);
         check(native.count == 1 && [native[0][@"apps"] isEqual:@[g2,g1]], @"原生模式按首个可见成员定位文件夹且只展示一次");
         check([LGGridPages(withFolders,@[],nil) isEqual:manual], @"恢复手动顺序并解散文件夹后保留原始分页");
@@ -725,6 +734,13 @@ int main(int argc, const char **argv) {
         NSDictionary *gridSort = LGGridSort(host,local);
         check([LGSortedEntries(@[two,ten,one],gridSort[@"mode"],gridSort[@"order"]) isEqual:@[ten,two,one]],
               @"读取新版原生网格顺序，新增副本保留扫描次序");
+        for (NSString *mode in LGAutomaticSortModes()) {
+            [host setObject:mode forKey:@"LCAppSortType"];
+            check([LGSelectedSortMode(LGGridSort(host,local)[@"mode"]) isEqual:mode] &&
+                  [[host arrayForKey:@"LCAppGridOrder"] isEqual:@[ten.nativeSortID]],
+                  [@"新版排序菜单选中状态与原生顺序 " stringByAppendingString:mode]);
+        }
+        check([LGSelectedSortMode(@"manual") isEqual:@"custom"], @"手动分页对应自订菜单项");
         [host setObject:@"custom" forKey:@"LCAppSortType"];
         check([LGGridSort(host,local)[@"mode"] isEqual:@"manual"], @"已有自订布局不被 LC 网格覆盖");
         [host removeObjectForKey:@"LCAppSortType"];
@@ -788,6 +804,10 @@ int main(int argc, const char **argv) {
         [NSFileManager.defaultManager removeItemAtURL:meta error:nil];
         BOOL exists = YES;
         check(!LCAppPlist(meta,&exists) && !exists, @"删除后清除缓存");
+        int held = open([testFile stringByAppendingString:@".lock"].fileSystemRepresentation,O_CREAT|O_RDWR,0600);
+        if (held < 0 || flock(held, LOCK_EX|LOCK_NB)) return 2;
+        check(!LCCommitConfig(NO, ^(NSMutableDictionary *config){config[@"busy"]=@YES;}), @"外部持锁时结束等待，不覆盖原文件");
+        close(held);
         LCCommitConfig(NO, ^(NSMutableDictionary *config){LCUpdateFolder(config,@"screenScaleFolders",@"A",@0.8,NO);});
         LCCommitConfig(NO, ^(NSMutableDictionary *config){LCUpdateFolder(config,@"screenScaleFolders",@"B",@1.2,NO);});
         check([LCLoadSharedConfig()[@"screenScaleFolders"] count] == 2, @"两应用设置独立保留");
