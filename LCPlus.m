@@ -48,6 +48,7 @@ static NSString *const LGAsNew;
 @interface NSUserDefaults (LCPrivate)
 + (nullable NSDictionary<NSString *, id> *)guestAppInfo;
 + (nullable NSBundle *)lcMainBundle;
++ (nullable NSString *)lcGuestAppId;
 @end
 
 @class LCPlusOverlayController;
@@ -211,12 +212,15 @@ static BOOL LCIsLiveContainerHostProcess(void) {
     if ([bundlePath containsString:@"/Documents/Applications/"]) {
         return NO;
     }
-    if (LCFindHostClass(@"DecoratedAppSceneViewController") != nil ||
-        LCFindHostClass(@"PiPManager") != nil ||
-        LCFindHostClass(@"LCMultitaskSceneViewController") != nil) {
-        return YES;
+    // LC_HOME_PATH exists in both processes. Prefer the host's own identity.
+    Class defaults = NSUserDefaults.class;
+    if ([defaults respondsToSelector:@selector(lcGuestAppId)] &&
+        [defaults respondsToSelector:@selector(lcMainBundle)]) {
+        if ([NSUserDefaults lcGuestAppId]) return NO;
+        if ([NSUserDefaults lcMainBundle] == NSBundle.mainBundle) return YES;
     }
-    return NO;
+    return LCFindHostClass(@"DecoratedAppSceneViewController") ||
+           LCFindHostClass(@"PiPManager") || LCFindHostClass(@"LCMultitaskSceneViewController");
 }
 
 static CFMutableDictionaryRef gOrigShouldAutorotateIMPs = NULL;
@@ -5617,10 +5621,7 @@ static void LCInstallHideMultitaskWindowBarHooksIfNeeded(void) {
 }
 
 static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
-    if (LCIsMultitaskExtensionProcess()) return;
-    if ([LCPlus isContainerGuestRunning]) return;
-    if (!LCIsLiveContainerHostProcess()) return;
-    if (gMultitaskHooksInstalled) return;
+    if (gMultitaskHooksInstalled || !LCIsLiveContainerHostProcess()) return;
     gMultitaskHooksInstalled = YES;
     LCInstallHideMultitaskWindowBarHooksIfNeeded();
 
@@ -6116,9 +6117,6 @@ static BOOL LGHost(void) {
     if (LGGet(defaults, @"lcGuestAppId") != nil) return NO;
     NSBundle *bundle = LGGet(defaults, @"lcMainBundle");
     NSString *version = bundle.infoDictionary[@"CFBundleShortVersionString"];
-    // Accept 3.8.0 and every later release/nightly (3.8.2, 3.8.11, 3.9.x, ...).
-    // The APIs this plugin relies on (LCUtils, generateIconForBundleURL:,
-    // livecontainer-launch, LCLoadTweaksToSelf) are unchanged across 3.8.x.
     if (![version isKindOfClass:NSString.class] || !LGVersionAtLeast(version, @"3.8.0")) return NO;
     LGDetectedVersion = version;
     return NSClassFromString(@"LCUtils") != Nil;
@@ -6254,14 +6252,15 @@ static NSString *LGCustomizationKey(LGEntry *entry) {
 static NSArray<LGEntry *> *LGSortedEntries(NSArray<LGEntry *> *apps, NSString *mode, NSArray *order) {
     NSMutableDictionary<NSString *, NSNumber *> *rank = [NSMutableDictionary new];
     for (id key in order) if ([key isKindOfClass:NSString.class] && !rank[key]) rank[key] = @(rank.count);
-    BOOL manual = [mode isEqual:@"manual"], custom = [mode isEqual:@"custom"];
+    BOOL manual = [mode isEqual:@"manual"], nativeGrid = [mode isEqual:@"grid"], custom = [mode isEqual:@"custom"];
     BOOL launched = [mode isEqual:@"last_launched"], installed = [mode isEqual:@"installationDate"];
     return [apps sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(LGEntry *a, LGEntry *b) {
         if (a.hidden != b.hidden) return a.hidden ? NSOrderedDescending : NSOrderedAscending;
-        if (manual || custom) {
+        if (manual || custom || nativeGrid) {
             NSNumber *x = rank[(manual ? a.folder : a.nativeSortID) ?: @""], *y = rank[(manual ? b.folder : b.nativeSortID) ?: @""];
             if (x && y) return [x compare:y];
             if (x || y) return x ? NSOrderedAscending : NSOrderedDescending;
+            if (nativeGrid) return NSOrderedSame;
         } else if (launched || installed) {
             NSDate *x = launched ? a.lastLaunched : a.installedAt;
             NSDate *y = launched ? b.lastLaunched : b.installedAt;
@@ -6418,6 +6417,10 @@ static BOOL LGImportAlive(BOOL cancelled, BOOL finished, BOOL sawBar, BOOL visib
     return !(sawBar && !visible && missing >= 0.65);
 }
 
+static BOOL LGNativeAppPageName(NSString *name) {
+    return [name isEqual:@"LCAppListViewController"] || [name hasSuffix:@".LCAppListViewController"];
+}
+
 static BOOL LGMatchesAppPage(NSString *title, NSString *appTitle, BOOL presented, BOOL selectedTab) {
     if (presented || !selectedTab) return NO;
     return !title.length || [title isEqual:appTitle];
@@ -6451,10 +6454,13 @@ static NSString *LGValidatedSort(NSString *mode) {
     return mode.length && [@[@"alphabetical", @"reverse_alphabetical", @"last_launched", @"installationDate", @"custom"] containsObject:mode] ? mode : @"default";
 }
 
-// LCAppSortType is the sole selection. Never write LC's flat custom order or flatten our pages.
+// LCPlus manual pages take precedence. Only read LC's own grid order.
 static NSDictionary *LGGridSort(NSUserDefaults *host, NSUserDefaults *local) {
     NSString *mode = LGValidatedSort([host stringForKey:@"LCAppSortType"]);
     if (![mode isEqual:@"custom"]) {
+        NSArray *order = [mode isEqual:@"default"] ? [host arrayForKey:@"LCAppGridOrder"] : nil;
+        if (order)
+            return @{@"mode":@"grid", @"order":order};
         return @{@"mode":mode, @"order":@[]};
     }
     return @{@"mode":@"manual", @"order":[local arrayForKey:LGOrder] ?: @[]};
@@ -9653,6 +9659,7 @@ static void LGObserveImport(NSProgress *progress);
         self.navTapGuard = nil;
     }
     LGSessionNativeMode = self.nativeMode;
+    [self bindNativeSortMenu];
     self.footerTapCount = 0;
 }
 - (void)updateIconLayout {
@@ -9733,8 +9740,10 @@ static void LGObserveImport(NSProgress *progress);
     BOOL seed = !self.followSort && !LGHasLayout(NSUserDefaults.standardUserDefaults);
     if (seed) {
         // On a first launch already set to Custom, import the existing LC order once.
-        NSArray *order = [LGSortStore() arrayForKey:@"LCCustomSortOrder"];
-        if (order.count) sort = @{@"mode":@"custom", @"order":order};
+        NSUserDefaults *store = LGSortStore();
+        NSArray *order = [store arrayForKey:@"LCAppGridOrder"];
+        if (order) sort = @{@"mode":@"grid", @"order":order};
+        else if ((order = [store arrayForKey:@"LCCustomSortOrder"]).count) sort = @{@"mode":@"custom", @"order":order};
     }
     NSArray<LGEntry *> *all = LGSortedEntries(self.scanOrder, sort[@"mode"], sort[@"order"]);
     if (owner.scanOrder && owner.allEntriesByKey) {
@@ -11738,7 +11747,36 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
 - (void)bindNativeSortMenu {
     UINavigationItem *item = self.parentViewController.navigationItem;
     if (!item || self.navigationController.topViewController != self.parentViewController) return;
-    static char boundKey;
+    static char boundKey, editKey;
+    if (LGNativeAppPageName(NSStringFromClass(self.parentViewController.class))) {
+        UIBarButtonItem *edit = item.rightBarButtonItems.firstObject;
+        if (!edit) return;
+        UIAction *saved = objc_getAssociatedObject(edit, &editKey);
+        if (self.nativeMode) {
+            if (saved) {
+                edit.menu = nil;
+                edit.primaryAction = saved;
+                objc_setAssociatedObject(edit, &editKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            return;
+        }
+        if (saved && objc_getAssociatedObject(edit, &boundKey) == self.menuBindingID) return;
+        if (!saved) {
+            NSBundle *bundle = LGGet(NSUserDefaults.class, @"lcMainBundle");
+            NSString *label = [bundle localizedStringForKey:@"lc.appList.editLayout" value:nil table:nil];
+            if (!edit.primaryAction || ![edit.accessibilityLabel isEqual:label]) return;
+            objc_setAssociatedObject(edit, &editKey, edit.primaryAction, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            edit.primaryAction = nil;
+        }
+        __weak typeof(self) weakGrid = self;
+        UIAction *arrange = LGMenuAction(@"整理主屏幕", @"square.grid.3x3", ^{ [weakGrid arrangeFromNativeSort]; });
+        UIAction *follow = LGMenuAction(@"跟随 LC 网格顺序", @"arrow.up.arrow.down", ^{ LGChooseSort(@"default"); });
+        arrange.state = self.followSort ? UIMenuElementStateOff : UIMenuElementStateOn;
+        follow.state = [self.sortPreferences[@"mode"] isEqual:@"grid"] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        objc_setAssociatedObject(edit, &boundKey, self.menuBindingID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        edit.menu = [UIMenu menuWithChildren:@[arrange, follow]];
+        return;
+    }
     for (UIBarButtonItem *button in item.rightBarButtonItems) {
         UIButton *custom = [button.customView isKindOfClass:UIButton.class] ? (UIButton *)button.customView : nil;
         UIMenu *original = custom.menu ?: button.menu;
@@ -12581,7 +12619,10 @@ static LGGridController *LGMountOverlay(UIViewController *host) {
 
 // Both mounting paths must exclude SwiftUI sheets, even before their title is populated.
 static BOOL LGIsAppListHost(UIViewController *vc) {
-    if (!vc || !strstr(class_getName(vc.class), "HostingController")) return NO;
+    if (!vc) return NO;
+    const char *name = class_getName(vc.class);
+    BOOL native = strstr(name, "LCAppListViewController") && LGNativeAppPageName(NSStringFromClass(vc.class));
+    if (!native && !strstr(name, "HostingController")) return NO;
     UINavigationController *nav = vc.navigationController;
     if (!nav || nav.viewControllers.count != 1 || nav.topViewController != vc) return NO;
     BOOL selected = YES, presented = NO;
@@ -12591,6 +12632,7 @@ static BOOL LGIsAppListHost(UIViewController *vc) {
         if ([parent isKindOfClass:UITabBarController.class] &&
             ((UITabBarController *)parent).selectedViewController != child) { selected = NO; break; }
     }
+    if (native) return selected && !presented;
     NSString *title = vc.navigationItem.title ?: nav.navigationBar.topItem.title;
     if (!title.length && !objc_getAssociatedObject(vc, LGOverlayKey)) {
         NSString *tab = vc.tabBarController.selectedViewController.tabBarItem.title;
@@ -12606,7 +12648,8 @@ static void LGRedirectSortSheet(LGGridController *grid) {
     if (!grid.onAppsTab || grid.draggingCell || !grid.parentViewController) return;
     UIViewController *sheet = grid.parentViewController.presentedViewController ?: grid.navigationController.presentedViewController;
     if (!sheet) sheet = grid.viewIfLoaded.window.rootViewController.presentedViewController;
-    if (!sheet || sheet.isBeingDismissed || sheet.presentedViewController ||
+    if (!sheet || LGNativeAppPageName(NSStringFromClass(grid.parentViewController.class)) ||
+        sheet.isBeingDismissed || sheet.presentedViewController ||
         [sheet isKindOfClass:UIAlertController.class] || [sheet isKindOfClass:LGGridController.class]) return;
     UIWindow *window = sheet.viewIfLoaded.window;
     if (!window || (grid.viewIfLoaded.window && window.windowScene != grid.view.window.windowScene)) return;

@@ -711,6 +711,9 @@ int main(int argc, const char **argv) {
         check([LGChangedSlots(@[one,two,ten],@[ten,two,one]) isEqual:@[@0,@2]] &&
               [LGChangedSlots(@[ten,two,one],@[one,two,ten]) isEqual:@[@0,@2]], @"双向切换顺序只更新受影响的格子");
         check(LGChangedSlots(apps,apps).count == 0 && LGChangedSlots(apps,@[one,two]) == nil, @"顺序不变无需更新，数量变化走分页更新");
+        check(LGNativeAppPageName(@"LiveContainerSwiftUI.LCAppListViewController") &&
+              LGNativeAppPageName(@"LCAppListViewController") && !LGNativeAppPageName(@"OtherLCAppListViewController") &&
+              !LGNativeAppPageName(@"LCAppSettingsViewController"), @"识别 UIKit 应用页并排除相似类名和设置页");
         check(!LGMatchesAppPage(@"",@"App",YES,YES) && !LGMatchesAppPage(@"自订",@"App",YES,YES), @"自订弹窗标题未加载和已加载时均不挂载网格");
         check(LGMatchesAppPage(@"My Apps",@"My Apps",NO,YES) && !LGMatchesAppPage(@"Custom",@"My Apps",NO,YES), @"英文原生应用标题与排序页面区分");
         check(!LGMatchesAppPage(@"App",@"App",NO,NO), @"后台标签不抢占网格");
@@ -718,6 +721,14 @@ int main(int argc, const char **argv) {
         NSString *hostSuite = [suite stringByAppendingString:@".host"];
         NSUserDefaults *host = [[NSUserDefaults alloc] initWithSuiteName:hostSuite];
         NSUserDefaults *local = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        [host setObject:@[ten.nativeSortID] forKey:@"LCAppGridOrder"];
+        NSDictionary *gridSort = LGGridSort(host,local);
+        check([LGSortedEntries(@[two,ten,one],gridSort[@"mode"],gridSort[@"order"]) isEqual:@[ten,two,one]],
+              @"读取新版原生网格顺序，新增副本保留扫描次序");
+        [host setObject:@"custom" forKey:@"LCAppSortType"];
+        check([LGGridSort(host,local)[@"mode"] isEqual:@"manual"], @"已有自订布局不被 LC 网格覆盖");
+        [host removeObjectForKey:@"LCAppSortType"];
+        [host removeObjectForKey:@"LCAppGridOrder"];
         check([LGGridSort(host,local)[@"mode"] isEqual:@"default"] && [LGValidatedSort(@"unknown") isEqual:@"default"], @"空值及未知模式回退默认顺序");
         [local setObject:@[@{@"id":@"home", @"apps":@[]}] forKey:LGSpaces];
         LGSeedLayout(local, apps);

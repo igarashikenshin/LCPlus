@@ -2,6 +2,12 @@
 
 LCPlus 是一款面向 LiveContainer 3.8.0 及以上版本的 iOS 插件。它将应用列表显示为可分页的图标网格，并提供侧边栏，让你在运行应用时直接切换窗口、调整缩放或进入画中画。
 
+## LiveContainer 3.8.18 安装
+
+在 LC 的模块管理中进入小写的 `global` 文件夹。如没有该文件夹，先在模块根目录创建。将 [LCPlus.dylib](https://github.com/igarashikenshin/LCPlus/releases/latest/download/LCPlus.dylib) 直接导入其中，确认文件位于 `Tweaks/global/LCPlus.dylib`，只保留一份启用的插件。开启开发者设置中的「向 LiveContainer 加载模块」，完全退出 LC 后重新打开。
+
+在应用页点右上角的布局按钮，可选择「整理主屏幕」或「跟随 LC 网格顺序」。切换到 LC 原生界面后，该按钮恢复原生编辑功能。
+
 ## 项目截图
 
 <p align="center">
