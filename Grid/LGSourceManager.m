@@ -17,7 +17,9 @@ NSUserDefaults *LGAppGroupDefaults(void) {
     return [[NSUserDefaults alloc] initWithSuiteName:groupID];
 }
 
-@implementation LGSourceManager
+@implementation LGSourceManager {
+    NSDictionary<NSString *, NSArray<LGSourceApp *> *> *_lastBatches;
+}
 
 + (instancetype)shared {
     static LGSourceManager *manager;
@@ -206,7 +208,10 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
     NSDictionary *root = (NSDictionary *)rootObject;
     NSString *sourceName = [root[@"name"] isKindOfClass:NSString.class] ? root[@"name"] : (baseURL.host.length ? baseURL.host : baseURL.lastPathComponent);
     id rawApps = root[@"apps"];
-    if (![rawApps isKindOfClass:NSArray.class]) return @[];
+    if (![rawApps isKindOfClass:NSArray.class]) {
+        if (outError) *outError = [NSError errorWithDomain:@"LCGridLayoutSource" code:3 userInfo:@{NSLocalizedDescriptionKey:@"源缺少有效的 apps 列表"}];
+        return nil;
+    }
     NSMutableArray<LGSourceApp *> *apps = [NSMutableArray array];
     for (id item in (NSArray *)rawApps) {
         if (![item isKindOfClass:NSDictionary.class]) continue;
@@ -243,6 +248,7 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
     NSArray<NSString *> *rawSources = LGSourceURLs();
     self.hasConfiguredSources = rawSources.count > 0;
     if (rawSources.count == 0) {
+        _lastBatches = nil;
         self.loading = NO;
         self.apps = @[];
         self.appsByBundle = @{};
@@ -252,7 +258,8 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
     }
 
     self.loading = YES;
-    NSMutableDictionary<NSNumber *, NSArray<LGSourceApp *> *> *batches = [NSMutableDictionary new];
+    NSDictionary *previous = _lastBatches;
+    NSMutableDictionary<NSString *, NSArray<LGSourceApp *> *> *batches = [NSMutableDictionary new];
     NSMutableArray<NSString *> *errors = [NSMutableArray array];
     NSLock *lock = [NSLock new];
     dispatch_group_t group = dispatch_group_create();
@@ -261,16 +268,16 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
         NSError *parseError = nil;
         NSArray<LGSourceApp *> *apps = nil;
         if (!error) apps = LGParseSourceData(data, url, &parseError);
-        if (error || !apps) {
+        NSString *source = rawSources[index];
+        [lock lock];
+        if (!apps) {
+            apps = previous[source];
             NSString *message = error.localizedDescription ?: parseError.localizedDescription ?: @"无法读取源";
-            [lock lock];
-            [errors addObject:[NSString stringWithFormat:@"%@：%@", url.host.length ? url.host : url.lastPathComponent, message]];
-            [lock unlock];
-        } else {
-            [lock lock];
-            batches[@(index)] = apps;
-            [lock unlock];
+            [errors addObject:[NSString stringWithFormat:@"%@：%@%@", url.host.length ? url.host : url.lastPathComponent,
+                               message, apps ? @"（沿用上次成功结果）" : @""]];
         }
+        if (apps) batches[source] = apps;
+        [lock unlock];
         dispatch_group_leave(group);
     };
 
@@ -292,6 +299,7 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
             });
         } else {
             NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+            request.cachePolicy = NSURLRequestReloadRevalidatingCacheData;
             request.timeoutInterval = 20.0;
             NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
                 if (!error && [response isKindOfClass:NSHTTPURLResponse.class]) {
@@ -309,14 +317,20 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
     dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         // Deterministic ties follow source preference, independent of network timing.
         NSMutableArray *collected = [NSMutableArray new];
-        for (NSUInteger i = 0; i < rawSources.count; i++)
-            if (batches[@(i)]) [collected addObjectsFromArray:batches[@(i)]];
+        for (NSString *source in rawSources)
+            if (batches[source]) [collected addObjectsFromArray:batches[source]];
         NSDictionary *index = LGMergeSources(collected);
         NSArray *apps = [index.allValues sortedArrayUsingComparator:^NSComparisonResult(LGSourceApp *a, LGSourceApp *b) {
             NSComparisonResult order = [a.name localizedCaseInsensitiveCompare:b.name];
             return order == NSOrderedSame ? [a.bundleId compare:b.bundleId] : order;
         }];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (![rawSources isEqual:LGSourceURLs()]) {
+                self.loading = NO;
+                [self refresh];
+                return;
+            }
+            self->_lastBatches = batches;
             self.appsByBundle = index;
             self.apps = apps;
             self.errors = errors;

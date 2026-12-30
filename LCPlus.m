@@ -3578,12 +3578,14 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
 
 // MARK: - 单任务透明穿透悬浮窗口 (LCPlusOverlayWindow)
 
+static NSMutableSet<NSString *> *LGClosingGuests(void);
+static void LGTrackGuestClose(NSString *uuid);
+
 @interface LCPlusOverlayController : UIViewController
 
 @property (nonatomic, strong) LCPlusBeadView *beadView;
 @property (nonatomic, strong) LCPlusDrawerView *drawerView;
 @property (nonatomic, strong) UIView *dimmingMaskView;
-@property (nonatomic, strong) NSMutableSet<NSString *> *closingUUIDs;
 
 @property (nonatomic, assign) BOOL isDrawerOpen;
 
@@ -3661,7 +3663,6 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     _sharedSidebarStyle = @"floatingBead";
     _edgeOriginRatio = 0.5;
     _sharedCollapsedOpacity = 0.80;
-    self.closingUUIDs = [NSMutableSet set];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(reloadSharedConfig)
@@ -4088,12 +4089,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         [runningUUIDs addObjectsFromArray:[[LCPlus runningMultitaskDataUUIDs] allObjects]];
     }
     // 已发起关闭的窗口会短暂残留，先隐藏其运行态，避免关闭按钮点第二次才消失。
-    if (self.closingUUIDs.count && gIsMultitaskHostMode) {
-        [runningUUIDs minusSet:self.closingUUIDs];
-        if (foregroundUUID.length && [self.closingUUIDs containsObject:foregroundUUID]) {
-            foregroundUUID = nil;
-        }
-    }
+    [runningUUIDs minusSet:LGClosingGuests()];
     if (foregroundUUID.length && ![runningUUIDs containsObject:foregroundUUID]) foregroundUUID = nil;
 
     // 运行中的应用仍可从侧边栏切回。
@@ -4165,13 +4161,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
         targetUUID = info[@"LCDataUUID"] ?: @"";
     }
-    if (!self.closingUUIDs) self.closingUUIDs = [NSMutableSet set];
-    if (targetUUID.length) [self.closingUUIDs addObject:targetUUID];
-
-    BOOL handled = targetUUID.length && [LCPlus closeRunningGuestWithDataUUID:targetUUID];
-    __weak typeof(self) weakSelf = self;
-    if (!handled) {
-        if (targetUUID.length) [self.closingUUIDs removeObject:targetUUID];
+    if (!targetUUID.length || ![LCPlus closeRunningGuestWithDataUUID:targetUUID]) {
         [self refreshAppList];
         if (!self.presentedViewController) {
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法关闭应用"
@@ -4181,14 +4171,8 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         }
         return;
     }
-    // 立刻刷新，把该应用显示为非运行；终止完成后再取消临时隐藏。
+    LGTrackGuestClose(targetUUID);
     [self refreshAppList];
-    if (targetUUID.length) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [weakSelf.closingUUIDs removeObject:targetUUID];
-            [weakSelf refreshAppList];
-        });
-    }
 }
 
 - (BOOL)isActiveMultitaskTrueFullscreen {
@@ -4791,7 +4775,7 @@ static UIWindow *LCSidebarHostWindow(void) {
 static UIViewController *LCFindRunningDecoratedSceneVC(NSString *dataUUID) {
     if (!dataUUID.length) return nil;
     for (UIViewController *vc in LCActiveViewControllersOfClass(LCFindHostClass(@"DecoratedAppSceneViewController"))) {
-        if ([LCWindowUUID(vc) isEqual:dataUUID]) return vc;
+        if ([LCWindowUUID(vc) isEqual:dataUUID] && LCGuestSceneIsRunning(vc)) return vc;
     }
     return nil;
 }
@@ -7037,7 +7021,9 @@ static void LGDeclaredIconPaths(id value, NSMutableSet<NSString *> *paths) {
         for (id child in value) LGDeclaredIconPaths(child, paths);
     } else if ([value isKindOfClass:NSString.class] && [value length] && ![value isAbsolutePath] &&
                ![[value pathComponents] containsObject:@".."]) {
-        for (NSString *suffix in @[@"", @".png", @"@2x.png", @"@3x.png", @".icon"]) [paths addObject:[value stringByAppendingString:suffix]];
+        NSString *base = [[value pathExtension].lowercaseString isEqual:@"png"] ? [value stringByDeletingPathExtension] : value;
+        [paths addObject:value];
+        for (NSString *suffix in @[@".png", @"@2x.png", @"@3x.png", @".icon"]) [paths addObject:[base stringByAppendingString:suffix]];
     }
 }
 static NSURL *LGImportPNG(NSURL *bundle, NSDictionary *info) {
@@ -7046,7 +7032,8 @@ static NSURL *LGImportPNG(NSURL *bundle, NSDictionary *info) {
         NSDictionary *icons = info[field];
         if ([icons isKindOfClass:NSDictionary.class]) LGDeclaredIconPaths(icons[@"CFBundlePrimaryIcon"], paths);
     }
-    LGDeclaredIconPaths(info[@"CFBundleIconFiles"] ?: info[@"CFBundleIconFile"], paths);
+    for (NSString *key in @[@"CFBundleIconFiles", @"CFBundleIconFile", @"CFBundleIconName"])
+        LGDeclaredIconPaths(info[key], paths);
     [paths addObjectsFromArray:@[@"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png", @"Icon.png"]];
     NSURL *best = nil;
     off_t size = 0;
@@ -7362,6 +7349,20 @@ static void LGRunningGuestDisplayCacheInvalidate(void) {
         sLGRunningLockInfoCache = nil;
         sLGRunningLockInfoCacheAt = 0;
     }
+}
+
+static void LGTrackGuestClose(NSString *uuid) {
+    if ([LGClosingGuests() containsObject:uuid]) return;
+    [LGClosingGuests() addObject:uuid];
+    LGRunningGuestDisplayCacheInvalidate();
+    // LC gives a guest three seconds to exit before forcing termination.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [LGClosingGuests() removeObject:uuid];
+        LGRunningGuestDisplayCacheInvalidate();
+        LCPlusOverlayController *sidebar = LCPlus.sharedManager.overlayController;
+        if (sidebar.isDrawerOpen && [[LCPlus runningMultitaskDataUUIDs] containsObject:uuid])
+            [sidebar refreshAppList];
+    });
 }
 
 static BOOL LGRunningGuestForDisplay(NSString *container) {
@@ -8078,7 +8079,6 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 @property(nonatomic, strong) UIButton *updateButton;
 @property(nonatomic, strong) UILabel *updateBadgeLabel;
 @property(nonatomic, copy) NSDictionary<NSString *, LGSourceApp *> *updatesByEntryKey;
-@property(nonatomic) BOOL sourceCheckStarted;
 @property(nonatomic, strong) NSArray<LGEntry *> *entries;
 @property(nonatomic, strong) NSMutableSet<NSString *> *failedIcons;
 @property(nonatomic, copy) NSString *lastIconContext;
@@ -8152,7 +8152,7 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 @property(nonatomic, strong) NSIndexPath *pressIndexPath;
 @property(nonatomic, strong) LGEntry *pressEntry;
 @property(nonatomic) CGFloat lastTopInset;
-@property(nonatomic) CFTimeInterval installHeaderUntil;
+@property(nonatomic) CFTimeInterval headerHoldUntil;
 @property(nonatomic) UIEdgeInsets lastSafeInsets;
 @property(nonatomic, strong) NSMutableSet<NSString *> *pendingIcons;
 @property(nonatomic, strong) NSDictionary<NSString *, UIImage *> *transitionIcons;
@@ -8408,10 +8408,10 @@ static void LGObserveImport(NSProgress *progress);
 }
 // SwiftUI replaces the progress spinner with the add button during installation.
 // Keep the last stable button baseline until the toolbar finishes its transition.
-- (BOOL)lgHoldInstallHeader {
+- (BOOL)lgHoldHeader {
     return !self.nativeMode && !self.layoutEditor &&
-        (self.installProgressTimer || (self.installRing && !self.installTarget) ||
-         CACurrentMediaTime() < self.installHeaderUntil);
+        (self.savedRightItems || self.installProgressTimer || (self.installRing && !self.installTarget) ||
+         CACurrentMediaTime() < self.headerHoldUntil);
 }
 
 - (CGFloat)lgTopInset {
@@ -8502,7 +8502,7 @@ static void LGObserveImport(NSProgress *progress);
         }
     }
     UIEdgeInsets safe = self.view.safeAreaInsets;
-    if ((self.savedRightItems || [self lgHoldInstallHeader]) && self.lastTopInset > 0 &&
+    if ([self lgHoldHeader] && self.lastTopInset > 0 &&
         CGSizeEqualToSize(self.panel.bounds.size, self.view.bounds.size)) return;
     CGFloat top = [self lgTopInset];
     if (fabs(top - self.lastTopInset) >= 1 || !UIEdgeInsetsEqualToEdgeInsets(safe, self.lastSafeInsets)) {
@@ -8518,7 +8518,7 @@ static void LGObserveImport(NSProgress *progress);
     BOOL sameSize = self.lastTopInset > 0 && CGSizeEqualToSize(self.panel.bounds.size, self.view.bounds.size);
     BOOL transitioning = self.navigationController.transitionCoordinator || self.presentedViewController ||
         self.activeGridMenu || self.folderCard || [self gridIsMoving] || !self.onAppsTab;
-    if (sameSize && (self.savedRightItems || [self lgHoldInstallHeader])) {
+    if (sameSize && [self lgHoldHeader]) {
         safe.top = self.lastSafeInsets.top;
         transitioning = YES;
     } else if (sameSize && transitioning) safe = self.lastSafeInsets;
@@ -8638,7 +8638,7 @@ static void LGObserveImport(NSProgress *progress);
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe {
     // Probe first (once a second), then borrow the host's font before measuring the
     // line height, so the title is the same object the native page draws.
-    BOOL stable = ![self lgHoldInstallHeader] && !self.navigationController.transitionCoordinator && !self.presentedViewController &&
+    BOOL stable = ![self lgHoldHeader] && !self.navigationController.transitionCoordinator && !self.presentedViewController &&
         !self.activeGridMenu && !self.folderCard && self.onAppsTab && ![self gridIsMoving];
     CGRect hostTitle = self.layoutEditor ? CGRectNull : (stable ? [self lgNativeTitleFrame] : self.cachedNativeTitleFrame);
     if (self.cachedNativeTitleFont && ![self.titleLabel.font isEqual:self.cachedNativeTitleFont]) {
@@ -9064,12 +9064,9 @@ static void LGObserveImport(NSProgress *progress);
     }
 }
 
-- (void)lgCheckSourcesIfNeeded {
-    if (self.sourceCheckStarted) return;
-    self.sourceCheckStarted = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [LGSourceManager.shared refresh];
-    });
+- (void)refreshGridAndSources {
+    [self refresh];
+    [LGSourceManager.shared refresh];
 }
 
 - (void)openSourceList {
@@ -9147,14 +9144,17 @@ static void LGObserveImport(NSProgress *progress);
     self.installRing = [[LGInstallRing alloc] initWithFrame:CGRectZero];
     if (!self.installIconKey && entry.hidden) self.installIconKey = LGCustomizationKey(entry);
     if (!self.installIconKey) {
+        NSURL *url = app.iconURL;
+        self.importIcon = url ? [LGSourceIcons() objectForKey:url.absoluteString] : nil;
         [self lgAddPendingApp:app];
         LGEntry *pending = self.pendingInstall;
-        NSURL *url = app.iconURL;
-        if (url && ![LGSourceIcons() objectForKey:url.absoluteString]) {
+        if (url && !self.importIcon) {
             __weak typeof(self) weakGrid = self;
             LGLoadSourceImage(url, 240, ^(UIImage *image) {
                 if (!image || weakGrid.pendingInstall != pending) return;
                 [LGSourceIcons() setObject:image forKey:url.absoluteString];
+                if (weakGrid.importIcon) return;
+                weakGrid.importIcon = image;
                 [weakGrid lgRefreshPendingCell:pending];
             });
         }
@@ -9193,9 +9193,7 @@ static void LGObserveImport(NSProgress *progress);
 }
 
 - (UIImage *)pendingIcon {
-    if (self.importIcon) return self.importIcon;
-    NSString *url = self.installTarget.iconURL.absoluteString;
-    return (url ? [LGSourceIcons() objectForKey:url] : nil) ?: [UIImage systemImageNamed:@"app.fill"];
+    return self.importIcon ?: [UIImage systemImageNamed:@"app.fill"];
 }
 
 - (void)lgBindRing:(LGCell *)cell entry:(LGEntry *)entry {
@@ -9354,25 +9352,30 @@ static void LGObserveImport(NSProgress *progress);
     return rendered;
 }
 
-// LC reads the extracted app's identifier before moving it. Capture the image
-// now, while both Info.plist and the asset catalog still share the same URL.
+// Both extraction callbacks must match the current install before adopting its file ID.
+- (BOOL)lgNeedsPreviewForIdentifier:(NSString *)identifier pending:(LGEntry *)pending {
+    if (!pending || self.pendingInstall != pending || self.importIcon || !identifier.length ||
+        (pending.bundleId.length && ![pending.bundleId isEqual:identifier])) return NO;
+    if (!LGSessionHiddenUnlocked) {
+        for (LGEntry *entry in self.scanOrder)
+            if (entry.hidden && [entry.bundleId isEqual:identifier]) return NO;
+    }
+    NSString *key = self.installTarget ? nil : LGInstallIconKey(identifier, self.entries, nil, [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew]);
+    if (!key) return YES;
+    self.installIconKey = key;
+    self.pendingInstall = nil;
+    self.pendingPage = nil;
+    [self filter];
+    [self lgRefreshVisibleUpdates];
+    return NO;
+}
+
+// LC can move Payload immediately after reading the identifier.
 - (void)lgCaptureImportBundle:(NSURL *)bundle identifier:(NSString *)identifier {
     LGEntry *pending = self.pendingInstall;
-    if (!pending || self.installTarget || self.importIcon || !identifier.length ||
-        (pending.bundleId.length && ![pending.bundleId isEqual:identifier])) return;
-    for (LGEntry *entry in self.scanOrder)
-        if (entry.hidden && !LGSessionHiddenUnlocked && [entry.bundleId isEqual:identifier]) return;
     NSDictionary *info = LCAppPlist([bundle URLByAppendingPathComponent:@"Info.plist"], NULL);
-    if (![info[@"CFBundleIdentifier"] isEqual:identifier] || [info[@"isHidden"] boolValue]) return;
-    NSString *key = LGInstallIconKey(identifier, self.entries, nil, [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew]);
-    if (key) {
-        self.installIconKey = key;
-        self.pendingInstall = nil;
-        self.pendingPage = nil;
-        [self filter];
-        [self lgRefreshVisibleUpdates];
-        return;
-    }
+    if (![info[@"CFBundleIdentifier"] isEqual:identifier] || [info[@"isHidden"] boolValue] ||
+        ![self lgNeedsPreviewForIdentifier:identifier pending:pending]) return;
     NSURL *png = LGImportPNG(bundle, info);
     UIImage *image = png ? [UIImage imageWithContentsOfFile:png.path] : nil;
     if (!image) image = [self lgRenderBundleIcon:bundle];
@@ -9406,13 +9409,8 @@ static void LGObserveImport(NSProgress *progress);
             bundle = fileID ? LGImportBundle(roots, fileID) : LGNewImportBundle(roots, known, since);
         }
         if (!bundle) return;
-        if (!fileID) {
-            id resource = nil;
-            [bundle getResourceValue:&resource forKey:NSURLFileResourceIdentifierKey error:nil];
-            if (resource) dispatch_async(dispatch_get_main_queue(), ^{
-                if (weakGrid.pendingInstall == pending) weakGrid.importBundleID = resource;
-            });
-        }
+        id resource = nil;
+        if (!fileID) [bundle getResourceValue:&resource forKey:NSURLFileResourceIdentifierKey error:nil];
         NSURL *plist = [bundle URLByAppendingPathComponent:@"Info.plist"];
         if (![plist.URLByResolvingSymlinksInPath.URLByDeletingLastPathComponent.path isEqual:bundle.URLByResolvingSymlinksInPath.path]) return;
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:plist error:nil];
@@ -9422,34 +9420,22 @@ static void LGObserveImport(NSProgress *progress);
         NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"];
         if (![name isKindOfClass:NSString.class] || !name.length) name = bundle.lastPathComponent.stringByDeletingPathExtension;
         NSURL *icon = LGImportPNG(bundle, info);
+        // Read before LC moves Payload out of its temporary directory.
+        UIImage *preview = icon ? LGSourceThumbnail([NSData dataWithContentsOfURL:icon], 240) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             LGGridController *grid = weakGrid;
-            if (!grid || grid.pendingInstall != pending || grid.installTarget || grid.importIcon) return;
-            if (pending.bundleId.length && ![pending.bundleId isEqual:identifier]) return;
-            for (LGEntry *entry in grid.scanOrder)
-                if (entry.hidden && !LGSessionHiddenUnlocked && [entry.bundleId isEqual:identifier]) return;
-            NSString *key = LGInstallIconKey(identifier, grid.entries, nil, [NSUserDefaults.standardUserDefaults boolForKey:LGAsNew]);
-            if (key) {
-                grid.installIconKey = key;
-                grid.pendingInstall = nil;
-                grid.pendingPage = nil;
-                [grid filter];
-                [grid lgRefreshVisibleUpdates];
-                return;
-            }
+            if (resource && grid.importBundleID && ![resource isEqual:grid.importBundleID]) return;
+            if (![grid lgNeedsPreviewForIdentifier:identifier pending:pending]) return;
+            if (resource) grid.importBundleID = resource;
             BOOL changed = ![pending.bundleId isEqual:identifier] || ![pending.name isEqual:name];
             pending.bundleId = identifier;
             pending.name = name;
             grid.installIconKey = LGCustomizationKey(pending);
             // Never feed a partially written asset catalog to IconServices.
-            if (extracted && [NSFileManager.defaultManager fileExistsAtPath:plist.path])
+            if (!preview && extracted && [NSFileManager.defaultManager fileExistsAtPath:plist.path])
                 grid.importIcon = [grid lgRenderBundleIcon:bundle];
+            if (!grid.importIcon) grid.importIcon = preview;
             if (changed || grid.importIcon) [grid lgRefreshPendingCell:pending];
-            if (icon && !grid.importIcon) LGLoadSourceImage(icon, 240, ^(UIImage *image) {
-                if (!image || weakGrid.pendingInstall != pending || weakGrid.importIcon) return;
-                weakGrid.importIcon = image;
-                [weakGrid lgRefreshPendingCell:pending];
-            });
         });
     });
 }
@@ -9471,20 +9457,24 @@ static void LGObserveImport(NSProgress *progress);
     }];
 }
 
+- (void)lgClearInstallPreview {
+    [self.installRing removeFromSuperview];
+    self.installRing = nil;
+    self.installIconKey = nil;
+    self.pendingInstall = nil;
+    self.pendingPage = nil;
+    self.importIcon = nil;
+    self.importProbe = 0;
+    self.importBundleID = nil;
+}
+
 - (void)lgDisplayImport:(BOOL)show value:(float)value {
     if (self.installTarget) return;
     if (!show) {
         if (!self.installRing) return;
-        self.installHeaderUntil = CACurrentMediaTime() + 0.45;
-        [self.installRing removeFromSuperview];
-        self.installRing = nil;
-        self.installIconKey = nil;
+        self.headerHoldUntil = CACurrentMediaTime() + 0.45;
         if (self.pendingInstall && !self.importIcon) LGLog(@"Import preview: ended without image");
-        self.pendingInstall = nil;
-        self.pendingPage = nil;
-        self.importIcon = nil;
-        self.importProbe = 0;
-        self.importBundleID = nil;
+        [self lgClearInstallPreview];
         // The next inventory refresh replaces the placeholder in one pass.
         self.needsReturnRefresh = YES;
         return;
@@ -9497,6 +9487,10 @@ static void LGObserveImport(NSProgress *progress);
         [self lgRefreshVisibleUpdates];
     }
     [self.installRing setProgress:value > 0 ? value : -1];
+    [self lgProbeImportAtProgress:value];
+}
+
+- (void)lgProbeImportAtProgress:(float)value {
     // Coalesce skipped milestones when a small IPA finishes in one tick.
     if (self.pendingInstall && !self.importIcon) {
         NSInteger stage = value >= 0.96f ? 6 : value >= 0.80f ? 5 : value >= 0.75f ? 4 :
@@ -9586,6 +9580,7 @@ static void LGObserveImport(NSProgress *progress);
             self.installLastChange = now;
             self.installLastProgress = value;
             [self.installRing setProgress:value];
+            if (value >= 0.8f) [self lgProbeImportAtProgress:value];
         }
     } else if (self.sawNativeInstallProgress) {
         // A navigation transition can briefly remove the progress bar.
@@ -9638,15 +9633,11 @@ static void LGObserveImport(NSProgress *progress);
 }
 
 - (void)lgFinishInstallWithRefresh:(BOOL)refresh removeTemp:(BOOL)removeTemp {
-    if (self.installProgressTimer) self.installHeaderUntil = CACurrentMediaTime() + 0.45;
+    if (self.installProgressTimer) self.headerHoldUntil = CACurrentMediaTime() + 0.45;
     self.installTarget = nil;
     [self lgStopNativeInstallMonitoring];
-    [self.installRing removeFromSuperview];
-    self.installRing = nil;
-    self.installIconKey = nil;
     BOOL hadPlaceholder = self.pendingInstall != nil;
-    self.pendingInstall = nil;
-    self.pendingPage = nil;
+    [self lgClearInstallPreview];
     if (hadPlaceholder && !refresh) [self filter];
     self.updateButton.menu = nil;
     self.updateButton.showsMenuAsPrimaryAction = NO;
@@ -9858,7 +9849,8 @@ static void LGObserveImport(NSProgress *progress);
     }
     if (self.layoutEditor) return;
     [self lgRefreshUpdateState];
-    [self lgCheckSourcesIfNeeded];
+    LGSourceManager *sources = LGSourceManager.shared;
+    if (!sources.appsByBundle && !sources.loading) [sources refresh];
 }
 - (void)loadSpaceOrder:(NSArray *)keys {
     NSMutableArray *hidden = [NSMutableArray new];
@@ -10075,7 +10067,7 @@ static void LGObserveImport(NSProgress *progress);
 }
 
 - (void)requestIconForEntry:(LGEntry *)entry key:(NSString *)key {
-    if (!key || [self.pendingIcons containsObject:key] || [self.failedIcons containsObject:key]) return;
+    if (!key || [self.pendingIcons containsObject:key]) return;
     [self.pendingIcons addObject:key];
     LGRenderedIconCache *cache = LGRenderedIconCache.shared;
     CGFloat scale = self.view.window.screen.scale;
@@ -10142,6 +10134,19 @@ static void LGObserveImport(NSProgress *progress);
         [grid scheduleNextIcon];
     });
 }
+- (void)retryIconForEntry:(LGEntry *)entry key:(NSString *)key {
+    if ([self.failedIcons containsObject:key]) return;
+    [self.failedIcons addObject:key];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        LGGridController *grid = weakSelf;
+        if (![grid.failedIcons containsObject:key] || ![grid hasVisibleIconRequest:key] ||
+            [grid.pendingIcons containsObject:key]) return;
+        [grid.pendingIcons addObject:key];
+        [grid.iconQueue addObject:@{@"entry":entry, @"key":key}];
+        [grid scheduleNextIcon];
+    });
+}
 - (void)generateIconForEntry:(LGEntry *)queuedEntry key:(NSString *)key {
     [self.pendingIcons removeObject:key];
     if (self.nativeMode || !self.onAppsTab) return;
@@ -10150,7 +10155,7 @@ static void LGObserveImport(NSProgress *progress);
     // A refresh may replace LGEntry while requests are queued; consult the current
     // inventory and recheck file metadata before using the host renderer.
     NSDictionary *info = LGPlist([entry.url URLByAppendingPathComponent:@"Info.plist"]);
-    if (!info) return;
+    if (!info) { [self retryIconForEntry:entry key:key]; return; }
     entry.iconMetadata = LGIconMetadata(info);
     entry.iconRevision = LGIconResourceRevision(entry.url, entry.iconMetadata);
     if (!LGIconRequestMatches(key, [self iconKeyForEntry:entry])) { [self refreshVisibleIcons]; return; }
@@ -10159,13 +10164,13 @@ static void LGObserveImport(NSProgress *progress);
     if (!icon) {
         icon = [self lgRenderBundleIcon:entry.url];
         if (!icon) {
-            [self.failedIcons addObject:key];
-            LGLog(@"Final icon unavailable; retry on refresh (no raw PNG substitution)");
+            [self retryIconForEntry:entry key:key];
             return;
         }
         if (!LGIconRequestMatches(key, [self iconKeyForEntry:entry])) return;
         [cache storeImage:icon key:key persist:YES];
     }
+    [self.failedIcons removeObject:key];
     [self showLoadedIcon:icon key:key];
 }
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -10644,14 +10649,8 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     LGLog(@"Closed running guest");
     NSString *container = entry.container ?: @"";
     if (container.length) {
-        [LGClosingGuests() addObject:container];
-        LGRunningGuestDisplayCacheInvalidate();
+        LGTrackGuestClose(container);
         [self lgRefreshRunningBadges];
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [LGClosingGuests() removeObject:container];
-            [weakSelf lgRefreshRunningBadges];
-        });
     } else {
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -10799,7 +10798,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     [collection registerClass:LGCell.class forCellWithReuseIdentifier:@"App"];
     if (!self.openFolderID) {
         UIRefreshControl *refresh = [UIRefreshControl new];
-        [refresh addTarget:self action:@selector(refresh) forControlEvents:UIControlEventValueChanged];
+        [refresh addTarget:self action:@selector(refreshGridAndSources) forControlEvents:UIControlEventValueChanged];
         collection.refreshControl = refresh;
     }
     UILabel *empty = [UILabel new];
@@ -11295,6 +11294,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
         [nav setLeftBarButtonItems:nil animated:animate];
         [nav setRightBarButtonItems:@[done] animated:animate];
     } else if (!editing && self.savedRightItems) {
+        self.headerHoldUntil = CACurrentMediaTime() + 0.45;
         [nav setLeftBarButtonItems:self.savedLeftItems animated:animate];
         [nav setRightBarButtonItems:self.savedRightItems animated:animate];
         self.savedLeftItems = self.savedRightItems = nil;
@@ -12611,7 +12611,7 @@ static void LGInstallImportIconObserver(void) {
         if (![bundle.URLByDeletingLastPathComponent.path isEqual:payload.URLByStandardizingPath.path] &&
             ![bundle.URLByDeletingLastPathComponent.path isEqual:payload.URLByResolvingSymlinksInPath.path]) return identifier;
         for (LGGridController *grid in LGOverlays.allObjects) {
-            if (!grid.pendingInstall || grid.installTarget || grid.importIcon) continue;
+            if (!grid.pendingInstall || grid.importIcon) continue;
             [grid lgCaptureImportBundle:bundle identifier:identifier];
         }
         return identifier;

@@ -23,7 +23,7 @@ static NSString *LGReleaseLabel(NSString *version, NSString *build) {
     return build.length ? [NSString stringWithFormat:@"%@ (%@)", version, build] : version;
 }
 
-static UIImage *LGSourceThumbnail(NSData *data, NSInteger pixels) {
+UIImage *LGSourceThumbnail(NSData *data, NSInteger pixels) {
     if (!data.length) return nil;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return nil;

@@ -3,6 +3,8 @@
 
 FOUNDATION_EXPORT NSCache<NSString *, UIImage *> *LGSourceIcons(void);
 
+FOUNDATION_EXPORT UIImage *LGSourceThumbnail(NSData *data, NSInteger pixels);
+
 // Decodes a bounded thumbnail off the main thread and completes on the main queue.
 FOUNDATION_EXPORT NSURLSessionDataTask *LGLoadSourceImage(NSURL *url, NSInteger pixels, void (^completion)(UIImage *));
 

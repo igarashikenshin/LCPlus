@@ -78,6 +78,7 @@ program = r"""
     'typedef NS_ENUM(NSInteger, LGImportState)', 'static NSString *LGTitle(void);') + extract(
     'static NSArray<NSString *> *LGAutomaticSortModes(void) {', 'static NSDictionary *LGSortPreferences(') + extract(
     'static NSUInteger LGSpaceIndex(', 'static NSUInteger LGCountHidden') + extract(
+    'static void LGDeclaredIconPaths(', 'static NSURL *LGImportPNG(') + extract(
     'static BOOL LGSourceHasUpdateForEntry(', '#pragma mark - Final rendered icon cache') + r"""
 """ + extract('static NSUInteger LGNextTapCount(', 'static UIUserInterfaceStyle LGPreferredAppearance(') + r"""
 typedef NSString UIImage;
@@ -143,6 +144,7 @@ static void LGLog(NSString *text) {}
 - (instancetype)initWithFrame:(CGRect)frame { return [super init]; }
 - (UIProgressView *)lgAppInstallBar { return self.bar; }
 - (void)lgStopNativeInstallMonitoring {}
+- (void)lgProbeImportAtProgress:(float)value {}
 - (void)showInstallError:(NSString *)message { self.reportedError = YES; }
 - (void)lgEndProgressObservation { self.endedObservation = YES; self.installRing = nil; }
 - (void)setProgress:(float)f { self.value = f; }
@@ -150,17 +152,17 @@ static void LGLog(NSString *text) {}
 """ + extract('- (void)lgMuteInstallBar:(UIProgressView *)bar {', '- (void)lgEndProgressObservation {') + r"""
 @end
 @interface LGGridController : Panel
-@property BOOL onAppsTab, layoutEditor, installTarget, importWasHidden, importEnded, needsReturnRefresh, arranging, draggingCell, installProgressTimer;
+@property BOOL savedRightItems, onAppsTab, layoutEditor, installTarget, importWasHidden, importEnded, needsReturnRefresh, arranging, draggingCell, installProgressTimer;
 @property(strong) LGEntry *pendingInstall;
 @property(strong) id pendingPage, installIconKey, importIcon, importBundleID;
 @property NSInteger importProbe, probes;
 @property NSUInteger subviewsAdded;
 @property float importLastValue;
-@property double importLastChange, installHeaderUntil;
+@property double importLastChange, headerHoldUntil;
 @property(strong) UIProgressView *importSource;
 @end
 @implementation LGGridController
-""" + extract("- (BOOL)lgHoldInstallHeader {", "- (CGFloat)lgTopInset {") + r"""
+""" + extract("- (BOOL)lgHoldHeader {", "- (CGFloat)lgTopInset {") + r"""
 - (id)window { return self; }
 - (id)collection { return self; }
 - (void)lgRefreshVisibleUpdates {}
@@ -169,7 +171,7 @@ static void LGLog(NSString *text) {}
 - (BOOL)showing { return self.installRing != nil && self.pendingInstall != nil; }
 #define LGInstallRing Panel
 - (LGGridController *)viewIfLoaded { return self; }
-""" + extract("- (void)lgDisplayImport:(BOOL)show value:(float)value {", "- (void)lgSyncExternalImport") + r"""
+""" + extract("- (void)lgClearInstallPreview {", "- (void)lgSyncExternalImport") + r"""
 @end
 """ + extract("static NSHashTable<LGGridController *> *LGOverlays;", "static void LGInstallImportIconObserver(") + r"""
 #undef CACurrentMediaTime
@@ -225,20 +227,24 @@ int main(int argc, const char **argv) {
         [installRoot addChild:sign withPendingUnitCount:20];
         sign.completedUnitCount = 10; [LGImportTimer fire];
         check(grid.showing && grid.installRing.value == 1, @"真实签名子进度叠加至 100%");
-        check([grid lgHoldInstallHeader], @"签名完成时保持顶部位置");
+        check([grid lgHoldHeader], @"签名完成时保持顶部位置");
+        grid.importBundleID = @"previous";
+        grid.importIcon = @"preview";
         testTime = 4; [LGImportTimer fire];
+        check(!grid.importBundleID && !grid.importIcon && !grid.importProbe, @"安装结束后清除前一个包的预览状态");
         check(!grid.showing && !LGImportTimer && grid.needsReturnRefresh, @"完成后停表并请求刷新");
         testTime = 4.2;
-        check(LGStableGridTop(98,102,YES,[grid lgHoldInstallHeader]) == 98 &&
-              LGStableGridTop(98,45,NO,[grid lgHoldInstallHeader]) == 45, @"工具栏回切不下移，旋转仍适配");
+        check(LGStableGridTop(98,102,YES,[grid lgHoldHeader]) == 98 &&
+              LGStableGridTop(98,45,NO,[grid lgHoldHeader]) == 45, @"工具栏回切不下移，旋转仍适配");
         testTime = 4.6;
-        check(![grid lgHoldInstallHeader], @"安装结束后恢复导航栏测量");
+        grid.savedRightItems = YES; check([grid lgHoldHeader], @"整理期间保持顶部位置"); grid.savedRightItems = NO;
+        check(![grid lgHoldHeader], @"安装结束后恢复导航栏测量");
         grid.bar.alpha = 0.75;
         grid.installProgressTimer = YES;
         grid.installTarget = YES;
         NSProgress *sourceInstall = [NSProgress discreteProgressWithTotalUnitCount:100];
         LGObserveImport(sourceInstall);
-        check([grid lgHoldInstallHeader], @"应用源交接 LC 后同样保持顶部位置");
+        check([grid lgHoldHeader], @"应用源交接 LC 后同样保持顶部位置");
         check(!grid.showing && grid.bar.alpha == 0 && !grid.bar.hidden && grid.bar.progress == .4f, @"图标安装隐藏顶部线条且保留真实进度");
         UIProgressView *oldBar = grid.bar;
         grid.bar = [UIProgressView new]; grid.bar.alpha = 1; grid.bar.progress = .96;
@@ -438,6 +444,12 @@ int main(int argc, const char **argv) {
             @"versionDescription":@"notes", @"description":@"intro", @"versionDate":@"2026-12-01", @"size":@"456",
             @"screenshotURLs":@[@"legacy.jpg"]};
         NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"name":@"Test", @"apps":@[modern,legacy]} options:0 error:nil];
+        NSMutableSet *paths = [NSMutableSet new];
+        LGDeclaredIconPaths(@[@"Logo.png", @"../Unsafe.png"], paths);
+        check([paths containsObject:@"Logo@3x.png"] && ![paths containsObject:@"../Unsafe.png"], @"图标扩展名与路径检查");
+        check(!LGParseSourceData([@"{}" dataUsingEncoding:NSUTF8StringEncoding], base, NULL) &&
+              LGParseSourceData([@"{\"apps\":[]}" dataUsingEncoding:NSUTF8StringEncoding], base, NULL) != nil,
+              @"源异常与有效空列表分开处理");
         NSArray<LGSourceApp *> *parsed = LGParseSourceData(json, base, NULL);
         check(parsed.count == 2 && [parsed.firstObject.summary isEqual:@"Summary"] &&
               [parsed.firstObject.subtitle isEqual:@"Subtitle"] && [parsed.firstObject.developerName isEqual:@"Dev"], @"读取应用详情");
