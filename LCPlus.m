@@ -51,6 +51,12 @@ static NSString *const LGUseGHProxy;
 + (nullable NSString *)lcGuestAppId;
 @end
 
+@protocol LGGuestSigning <NSObject>
+- (instancetype)initWithBundlePath:(NSString *)path;
+- (void)patchExecAndSignIfNeedWithCompletionHandler:(void (^)(bool, NSString *))completion
+                                    progressHandler:(void (^)(NSProgress *))progress forceSign:(BOOL)force;
+@end
+
 @class LCPlusOverlayController;
 @class LCPlusOverlayWindow;
 @class LCPlusBeadView;
@@ -7626,24 +7632,55 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates };
 
 - (LGStoreController *)store { return (LGStoreController *)self.tabBarController; }
 
-- (void)loadIcon:(NSURL *)url {
-    if (!url || [_iconRequests containsObject:url]) return;
+static void LGSetStoreIcon(UITableViewCell *cell, UIImage *image) {
+    UIListContentConfiguration *content = (id)cell.contentConfiguration;
+    if (!image || ![content isKindOfClass:UIListContentConfiguration.class] || content.image == image) return;
+    content = [content copy];
+    content.image = image;
+    cell.contentConfiguration = content;
+}
+
+- (NSURL *)iconURLAtPath:(NSIndexPath *)path {
+    if (self.page == LGCategories || (NSUInteger)path.row >= self.filteredApps.count) return nil;
+    return self.filteredApps[path.row].iconURL;
+}
+
+- (void)finishIconRequest:(NSURL *)url retry:(BOOL)retry {
+    [_iconRequests removeObject:url];
+    if (!self.isViewLoaded || (retry && !self.view.window)) return;
+    UIImage *image = [LGSourceIcons() objectForKey:url.absoluteString];
+    for (NSIndexPath *path in self.tableView.indexPathsForVisibleRows) {
+        if (![[self iconURLAtPath:path] isEqual:url]) continue;
+        if (!image) {
+            if (retry) [self loadIcon:url retry:NO];
+            return;
+        }
+        LGSetStoreIcon([self.tableView cellForRowAtIndexPath:path], image);
+    }
+}
+
+- (void)loadIcon:(NSURL *)url retry:(BOOL)retry {
+    if ([_iconRequests containsObject:url]) return;
     [_iconRequests addObject:url];
     __weak typeof(self) weakSelf = self;
     LGLoadSourceImage(url, 240, ^(UIImage *image) {
-        LGStoreList *list = weakSelf;
-        if (!list) return;
-        [list->_iconRequests removeObject:url];
-        if (!image) return;
-        [LGSourceIcons() setObject:image forKey:url.absoluteString];
-        for (NSIndexPath *path in list.tableView.indexPathsForVisibleRows) {
-            if ((NSUInteger)path.row >= list.filteredApps.count || ![list.filteredApps[path.row].iconURL isEqual:url]) continue;
-            UITableViewCell *cell = [list.tableView cellForRowAtIndexPath:path];
-            UIListContentConfiguration *content = [(UIListContentConfiguration *)cell.contentConfiguration copy];
-            content.image = image;
-            cell.contentConfiguration = content;
-        }
+        if (image) [LGSourceIcons() setObject:image forKey:url.absoluteString];
+        if (!image && retry && !url.isFileURL) {
+            // Reserve the URL until retry, even if the list reloads in between.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 750 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                [weakSelf finishIconRequest:url retry:YES];
+            });
+        } else [weakSelf finishIconRequest:url retry:NO];
     });
+}
+
+// UIKit can prepare a row before an earlier request populates the cache.
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)path {
+    NSURL *url = [self iconURLAtPath:path];
+    if (!url) return;
+    UIImage *cached = [LGSourceIcons() objectForKey:url.absoluteString];
+    if (cached) LGSetStoreIcon(cell, cached);
+    else [self loadIcon:url retry:YES];
 }
 
 - (void)viewDidLoad {
@@ -7814,7 +7851,6 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates };
     content.imageProperties.reservedLayoutSize = CGSizeMake(56, 56);
     content.imageProperties.cornerRadius = 13;
     cell.contentConfiguration = content;
-    if (!image) [self loadIcon:app.iconURL];
     return cell;
 }
 
@@ -8299,8 +8335,7 @@ static UIViewController *LGBannerControllerForView(UIView *view) {
 - (void)lgPresentLCPlusAppSettingsForEntry:(LGEntry *)entry;
 - (void)lgScanNativeListForEntry:(LGEntry *)entry scrollView:(UIScrollView *)scrollView originalOffset:(CGPoint)originalOffset offset:(CGFloat)offset;
 - (BOOL)lgLaunchViaHostAPI:(LGEntry *)entry;
-- (BOOL)lgShouldLaunchInMultitaskForEntry:(LGEntry *)entry;
-- (BOOL)lgLaunchHiddenEntryDirectly:(LGEntry *)entry;
+- (void)lgLaunchHiddenEntryDirectly:(LGEntry *)entry;
 - (NSSet<NSString *> *)lgQueryRunningMultitaskUUIDs;
 - (NSSet<NSString *> *)lgCachedRunningMultitaskUUIDs;
 - (BOOL)lgEntryIsRunning:(LGEntry *)entry activeUUIDs:(NSSet<NSString *> *)activeUUIDs;
@@ -10434,12 +10469,7 @@ static void LGObserveImport(NSProgress *progress);
     return YES;
 }
 
-// Hidden apps are not in LiveContainer's visible app model, so the normal
-// livecontainer-launch deep link resolves to "App not found" when strict hiding is
-// enabled. Launch them through the host's own launch entry instead, respecting the
-// app's multitask preference.
-- (BOOL)lgShouldLaunchInMultitaskForEntry:(LGEntry *)entry {
-    NSDictionary *meta = LGPlist([entry.url URLByAppendingPathComponent:@"LCAppInfo.plist"]);
+static BOOL LGUsesMultitask(NSDictionary *meta) {
     if ([meta[@"classicMode"] boolValue]) return NO;
     NSInteger specified = [meta[@"MultitaskSpecified"] integerValue];
     if (specified == 2) return YES;
@@ -10447,15 +10477,46 @@ static void LGObserveImport(NSProgress *progress);
     return [NSUserDefaults.standardUserDefaults boolForKey:@"LCLaunchInMultitaskMode"];
 }
 
-- (BOOL)lgLaunchHiddenEntryDirectly:(LGEntry *)entry {
-    NSDictionary *meta = LGPlist([entry.url URLByAppendingPathComponent:@"LCAppInfo.plist"]);
-    BOOL isJIT = [meta[@"isJITNeeded"] boolValue] || [meta[@"isJITEnabled"] boolValue];
-
-    if (entry.container.length && [self lgShouldLaunchInMultitaskForEntry:entry]) {
-        if ([LCPlus launchGuestInMultitaskWithFolderName:entry.folder appName:entry.name
-                                               dataUUID:entry.container isJIT:isJIT]) return YES;
+// Strict hiding prevents URL lookup. Use the same non-forced executable check
+// as LCAppModel.signApp before entering either direct launch path.
+- (void)lgLaunchHiddenEntryDirectly:(LGEntry *)entry {
+    Class cls = LCFindHostClass(@"LCAppInfo");
+    if (![cls instancesRespondToSelector:@selector(initWithBundlePath:)] ||
+        ![cls instancesRespondToSelector:@selector(patchExecAndSignIfNeedWithCompletionHandler:progressHandler:forceSign:)]) {
+        [self showError:@"当前 LC 缺少签名检查接口，请从 LC 原生界面启动应用。"];
+        return;
     }
-    return [self lgLaunchViaHostAPI:entry];
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"SigningInProgress"]) {
+        [self showError:@"LC 正在签名，请完成后再试。"];
+        return;
+    }
+    NSString *container = entry.container;
+    id<LGGuestSigning> app = [(id<LGGuestSigning>)[cls alloc] initWithBundlePath:entry.url.path];
+    if (!app) { [self showError:@"无法读取应用信息，请在 LC 中检查安装。"]; return; }
+    __weak typeof(self) weakSelf = self;
+    [app patchExecAndSignIfNeedWithCompletionHandler:^(bool success, NSString *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LGGridController *grid = weakSelf;
+            if (!grid.onAppsTab || grid.nativeMode || !LGSessionHiddenUnlocked || !grid.viewIfLoaded.window) return;
+            if (!success) {
+                [grid.recentLaunches removeObjectForKey:entry.url.path];
+                [grid showError:error.length ? error : @"LC 签名检查失败，请在原生应用设置中重新签名。"];
+                return;
+            }
+            NSDictionary *meta = nil;
+            if (LGEntryStateFor(entry.url, &meta) != LGEntryStateHidden ||
+                ![entry.container isEqual:container] ||
+                !([LCAppContainer(meta) isEqual:container] || [LCExplicitContainerNames(meta) containsObject:container])) {
+                [grid refresh];
+                return;
+            }
+            if ([grid lgHandleRunningGuest:entry]) return;
+            BOOL jit = [meta[@"isJITNeeded"] boolValue] || [meta[@"isJITEnabled"] boolValue];
+            if (LGUsesMultitask(meta) && [LCPlus launchGuestInMultitaskWithFolderName:entry.folder
+                appName:entry.name dataUUID:container isJIT:jit]) return;
+            if (![grid lgLaunchViaHostAPI:entry]) [grid showError:@"LC 未接受启动请求，请从原生界面重试。"];
+        });
+    } progressHandler:^(__unused NSProgress *progress) {} forceSign:NO];
 }
 
 - (UIScrollView *)lgNativeListScrollView {
@@ -10720,7 +10781,10 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 
     // Hidden apps cannot be resolved by LiveContainer's visible-model deep-link
     // handler (strict hiding). Use the host launch APIs directly for them.
-    if (entry.hidden && entry.container.length && [self lgLaunchHiddenEntryDirectly:entry]) return;
+    if (entry.hidden && entry.container.length) {
+        [self lgLaunchHiddenEntryDirectly:entry];
+        return;
+    }
 
     // Single source of truth: open the app with its own launch URL and let LC's
     // native flow (onOpenURL -> dispatchURL -> LCAppModel.runApp) do everything.
