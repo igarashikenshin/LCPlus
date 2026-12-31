@@ -86,6 +86,10 @@ NSString *LCAppContainer(NSDictionary *meta) {
     return multiple ? nil : only;
 }
 
+NSArray<NSString *> *LCExplicitContainerNames(NSDictionary *meta) {
+    return LCContainerNames(@{@"LCContainers":meta[@"LCContainers"] ?: @[]});
+}
+
 NSURL *LCSharedAppsRoot(void) {
     Class utils = NSClassFromString(@"LCSharedUtils");
     SEL sel = NSSelectorFromString(@"appGroupPath");

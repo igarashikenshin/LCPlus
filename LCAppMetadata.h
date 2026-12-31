@@ -4,6 +4,7 @@
 NS_ASSUME_NONNULL_BEGIN
 NSDictionary * _Nullable LCAppPlist(NSURL *url, BOOL * _Nullable exists);
 NSString * _Nullable LCAppContainer(NSDictionary * _Nullable meta);
+NSArray<NSString *> * _Nullable LCExplicitContainerNames(NSDictionary * _Nullable meta);
 NSURL * _Nullable LCSharedAppsRoot(void);
 NSArray<NSURL *> *LCAppsRoots(NSURL * _Nullable documents);
 void LCClearMetadataCache(void);

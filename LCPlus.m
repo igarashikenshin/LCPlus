@@ -939,6 +939,13 @@ static void LCInstallScaleHooksIfNeeded(void) {
 
 static char LCScaleOwner;
 
+static BOOL LCFrontWindowVisible(UIView *view) {
+    for (UIView *sibling in view.superview.subviews.reverseObjectEnumerator) {
+        if (!sibling.hidden && sibling.alpha > 0.1) return sibling == view;
+    }
+    return NO;
+}
+
 static NSString *LCWindowUUID(UIViewController *vc) {
     @try {
         id uuid = [vc valueForKey:@"dataUUID"];
@@ -989,6 +996,7 @@ static void LCApplyScreenScaleNow(void) {
 // MARK: - LCPlusAppInfo 实现
 
 @interface LCPlusAppInfo ()
+@property(nonatomic, strong) NSURL *bundleURL;
 @property(nonatomic) BOOL singleGuestActive;
 @property(nonatomic, copy) NSString *gridKey;
 @property(nonatomic) BOOL lcHidden;
@@ -1037,6 +1045,12 @@ static NSArray *LCSidebarGroups(NSArray<LCPlusAppInfo *> *apps, NSOrderedSet *pi
     return @[front, back, pinned, others];
 }
 
+static BOOL LCSameSidebarApp(LCPlusAppInfo *a, LCPlusAppInfo *b) {
+    return a.icon == b.icon && a.isJITEnabled == b.isJITEnabled && [a.name isEqual:b.name] &&
+        [a.folderName isEqual:b.folderName] && [a.dataUUID isEqual:b.dataUUID] &&
+        [a.bundleIdentifier isEqual:b.bundleIdentifier] && [a.bundleURL isEqual:b.bundleURL];
+}
+
 // MARK: - 单任务悬浮微珠视图 (LCPlusBeadView)
 
 static CGPoint LCBeadDragCenter(CGPoint origin, CGPoint start, CGPoint touch, CGSize canvas) {
@@ -1057,15 +1071,12 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
 @property (nonatomic, readonly) BOOL movingBead;
 @property (nonatomic, copy, nullable) void (^onPanEnded)(CGPoint center);
 
-- (void)playIntroBreathingEffect;
-- (void)stopIntroBreathingEffect;
 
 @end
 
 @implementation LCPlusBeadView {
     UIView *_grabberBarView;
     BOOL _didTriggerSwipeOpen;
-    BOOL _didPlayIntroBreath;
     CGPoint _dragStart;
     CGPoint _dragOrigin;
 }
@@ -1252,7 +1263,7 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
     glassHost.layer.mask.frame = glassHost.bounds;
     ((CAShapeLayer *)glassHost.layer.mask).path = fillPath.CGPath;
 
-    // Layer 3: 轻透表面光泽渐变（叠加于真实毛玻璃之上，提供前 3 秒内部呼吸载体）
+    // Layer 3: 轻透表面光泽渐变（叠加于真实毛玻璃之上）
     if (!bezelBody) {
         bezelBody = [CAGradientLayer layer];
         bezelBody.name = @"lcBezelBody";
@@ -1320,63 +1331,10 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
     bezelRimGrad.mask.frame = bezelRimGrad.bounds;
     ((CAShapeLayer *)bezelRimGrad.mask).path = rimPath.CGPath;
     [CATransaction commit];
-
-    if (!_didPlayIntroBreath && w > 0 && h > 0 && self.window != nil) {
-        _didPlayIntroBreath = YES;
-        [self playIntroBreathingEffect];
-    }
-}
-
-- (void)didMoveToWindow {
-    [super didMoveToWindow];
-    if (self.window != nil && !_didPlayIntroBreath && _grabberBarView.bounds.size.width > 0) {
-        _didPlayIntroBreath = YES;
-        [self playIntroBreathingEffect];
-    }
-}
-
-- (void)playIntroBreathingEffect {
-    [self stopIntroBreathingEffect];
-
-    NSArray<CAMediaTimingFunction *> *eases = @[
-        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
-        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
-        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
-        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]
-    ];
-    NSArray<NSNumber *> *times = @[@0.0, @0.25, @0.50, @0.75, @1.0];
-
-    // 仅在前 3 秒内对弧线内部渐变体与棱镜高光弧执行 2 个周期的柔和透明度呼吸（每周期 1.5s，3 秒后自动静止）
-    for (CALayer *sub in _grabberBarView.layer.sublayers) {
-        if ([sub.name isEqualToString:@"lcBezelBody"]) {
-            CAKeyframeAnimation *anim = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-            anim.values = @[@1.0, @0.18, @1.0, @0.18, @1.0];
-            anim.keyTimes = times;
-            anim.timingFunctions = eases;
-            anim.duration = 3.0;
-            anim.removedOnCompletion = YES;
-            [sub addAnimation:anim forKey:@"lcIntroBreath"];
-        } else if ([sub.name isEqualToString:@"lcBezelRimGrad"]) {
-            CAKeyframeAnimation *anim = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-            anim.values = @[@1.0, @0.52, @1.0, @0.52, @1.0];
-            anim.keyTimes = times;
-            anim.timingFunctions = eases;
-            anim.duration = 3.0;
-            anim.removedOnCompletion = YES;
-            [sub addAnimation:anim forKey:@"lcIntroBreath"];
-        }
-    }
-}
-
-- (void)stopIntroBreathingEffect {
-    for (CALayer *sub in _grabberBarView.layer.sublayers) {
-        [sub removeAnimationForKey:@"lcIntroBreath"];
-    }
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
-    [self stopIntroBreathingEffect];
     [self animateBezelBulgeDepth:18.0 duration:0.26];
 }
 
@@ -1806,7 +1764,7 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
 
 // MARK: - 单任务侧边抽屉面板视图 (LCPlusDrawerView)
 
-@interface LCPlusDrawerView : UIView <UIGestureRecognizerDelegate>
+@interface LCPlusDrawerView : UIView
 
 @property (nonatomic, copy, nullable) void (^onSelectApp)(LCPlusAppInfo *app);
 @property (nonatomic, copy, nullable) void (^onLongPressApp)(LCPlusAppInfo *app);
@@ -1821,7 +1779,6 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
 @property (nonatomic, copy, nullable) void (^onOpenSettings)(void);
 
 - (void)reloadWithApps:(NSArray<LCPlusAppInfo *> *)apps foregroundUUID:(nullable NSString *)foregroundUUID runningUUIDs:(nullable NSSet<NSString *> *)runningUUIDs;
-- (void)playEntranceWaveFromRight:(BOOL)fromRight;
 - (void)setAutoRotateEnabled:(BOOL)enabled;
 - (void)setAutoRotateRowHidden:(BOOL)hidden;
 - (void)setScreenScale:(CGFloat)scale;
@@ -1928,7 +1885,7 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
     _stackView = [[UIStackView alloc] init];
     _stackView.translatesAutoresizingMaskIntoConstraints = NO;
     _stackView.axis = UILayoutConstraintAxisVertical;
-    _stackView.spacing = 8.0;
+    _stackView.spacing = 7.0;
     _stackView.alignment = UIStackViewAlignmentFill;
     _stackView.distribution = UIStackViewDistributionFill;
     [_scrollView addSubview:_stackView];
@@ -1987,8 +1944,8 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
     btn.layer.cornerCurve = kCACornerCurveContinuous;
     btn.layer.borderWidth = 0.0;
     btn.accessibilityLabel = title;
-    [btn addTarget:self action:@selector(handleTileTouchDown:) forControlEvents:UIControlEventTouchDown];
-    [btn addTarget:self action:@selector(handleTileTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [btn addTarget:self action:@selector(handleTileTouchDown:) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [btn addTarget:self action:@selector(handleTileTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
     [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
 
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightSemibold];
@@ -2207,7 +2164,8 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
     _isScalePopoverOpen = !_isScalePopoverOpen;
     BOOL expand = _isScalePopoverOpen;
     if (expand) _scalePopoverBar.hidden = NO;
-    [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.24 delay:0
+                       options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
         self->_scalePopoverBar.alpha = expand ? 1.0 : 0.0;
         self->_scaleActionButton.backgroundColor = expand ? [[UIColor systemIndigoColor] colorWithAlphaComponent:0.35] : [UIColor clearColor];
         self->_scrollView.contentInset = UIEdgeInsetsMake(14.0, 0.0, expand ? 154.0 : 76.0, 0.0);
@@ -2328,48 +2286,35 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
 }
 
 - (void)reloadWithApps:(NSArray<LCPlusAppInfo *> *)apps foregroundUUID:(nullable NSString *)foregroundUUID runningUUIDs:(nullable NSSet<NSString *> *)runningUUIDs {
-    for (UIView *sub in [_stackView.arrangedSubviews copy]) {
-        [_stackView removeArrangedSubview:sub];
-        [sub removeFromSuperview];
-    }
-
     NSOrderedSet *pins = [NSOrderedSet orderedSetWithArray:LCSharedPinnedFolders()];
     NSArray *groups = LCSidebarGroups(apps, pins, gIsMultitaskHostMode, foregroundUUID, runningUUIDs);
-    _stackView.spacing = 7.0;
+    NSArray<UIView *> *rows = _stackView.arrangedSubviews;
+    NSUInteger index = 0;
     for (NSUInteger section = 0; section < groups.count; section++) {
         for (LCPlusAppInfo *app in groups[section]) {
-            UIView *row = [self createGlassListRowWithApp:app isForeground:section == 0
-                isRunning:section < 2 isPinned:[pins containsObject:app.folderName]];
-            [_stackView addArrangedSubview:row];
+            UIView *row = index < rows.count ? rows[index] : nil;
+            LCPlusAppInfo *old = row ? objc_getAssociatedObject(row, "LCAppInfoObject") : nil;
+            // Both buttons resolve their action from the containing row.
+            NSInteger style = section + (gIsMultitaskHostMode ? 4 : 0);
+            if (!old || row.tag != style || !LCSameSidebarApp(old, app)) {
+                [row removeFromSuperview];
+                row = [self createGlassListRowWithApp:app isForeground:section == 0
+                    isRunning:section < 2 isPinned:section == 2];
+                row.tag = style;
+                [_stackView insertArrangedSubview:row atIndex:index];
+            }
+            index++;
         }
     }
-}
-
-- (void)playEntranceWaveFromRight:(BOOL)fromRight {
-    NSArray<UIView *> *rows = _stackView.arrangedSubviews;
-    CGFloat dx = fromRight ? 34.0 : -34.0;
-    for (NSUInteger i = 0; i < rows.count; i++) {
-        UIView *row = rows[i];
-        row.alpha = 0.0;
-        row.transform = CGAffineTransformConcat(
-            CGAffineTransformMakeScale(0.84, 0.84),
-            CGAffineTransformMakeTranslation(dx, 8.0)
-        );
-        NSTimeInterval delay = MIN(i * 0.026, 0.20);
-        [UIView animateWithDuration:0.46
-                              delay:delay
-             usingSpringWithDamping:0.68
-              initialSpringVelocity:0.85
-                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut
-                         animations:^{
-            row.alpha = 1.0;
-            row.transform = CGAffineTransformIdentity;
-        } completion:nil];
-    }
+    while (index < rows.count) [rows[index++] removeFromSuperview];
 }
 
 - (UIView *)createGlassListRowWithApp:(LCPlusAppInfo *)app isForeground:(BOOL)isForeground isRunning:(BOOL)isRunning isPinned:(BOOL)isPinned {
-    UIButton *card = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIView *card = [UIView new];
+    UIButton *select = [UIButton buttonWithType:UIButtonTypeCustom];
+    select.translatesAutoresizingMaskIntoConstraints = NO;
+    select.accessibilityLabel = app.name;
+    [card addSubview:select];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     card.layer.borderWidth = 0.55;
     if (isForeground) {
@@ -2396,7 +2341,7 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
     iconView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
     iconView.translatesAutoresizingMaskIntoConstraints = NO;
     iconView.userInteractionEnabled = NO;
-    [card addSubview:iconView];
+    [select addSubview:iconView];
 
     UIStackView *textStack = [[UIStackView alloc] init];
     textStack.axis = UILayoutConstraintAxisVertical;
@@ -2430,10 +2375,13 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
 
     [textStack addArrangedSubview:nameLabel];
     [textStack addArrangedSubview:subLabel];
-    [card addSubview:textStack];
+    [select addSubview:textStack];
+    select.accessibilityValue = subLabel.text;
 
     UIView *trailingView = nil;
-    if (isRunning && gIsMultitaskHostMode) {
+    // Disjoint controls: the close target cannot dispatch the foreground row's minimize action.
+    BOOL closable = isRunning && gIsMultitaskHostMode;
+    if (closable) {
         UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
         closeButton.translatesAutoresizingMaskIntoConstraints = NO;
         UIImageSymbolConfiguration *closeCfg = [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightSemibold];
@@ -2441,12 +2389,11 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
         closeButton.tintColor = [UIColor colorWithRed:1.0 green:0.32 blue:0.28 alpha:0.95];
         closeButton.accessibilityLabel = [NSString stringWithFormat:@"关闭 %@", app.name];
         closeButton.accessibilityHint = @"关闭这个正在运行的应用";
-        objc_setAssociatedObject(closeButton, "LCPlusCloseAppInfo", app, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [closeButton addTarget:self action:@selector(handleListCloseTapped:) forControlEvents:UIControlEventTouchUpInside];
         [card addSubview:closeButton];
         [NSLayoutConstraint activateConstraints:@[
-            [closeButton.widthAnchor constraintEqualToConstant:28.0],
-            [closeButton.heightAnchor constraintEqualToConstant:28.0]
+            [closeButton.widthAnchor constraintEqualToConstant:54],
+            [closeButton.heightAnchor constraintEqualToAnchor:card.heightAnchor]
         ]];
         trailingView = closeButton;
     } else if (isForeground || isRunning) {
@@ -2462,26 +2409,6 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
         dot.layer.shadowRadius = 5.0;
         dot.layer.shadowOpacity = 0.9;
         dot.layer.shadowOffset = CGSizeZero;
-        if (isForeground) {
-            // 前台活跃应用呼吸脉冲光效
-            CABasicAnimation *pulseScale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-            pulseScale.fromValue = @0.92;
-            pulseScale.toValue = @1.32;
-            pulseScale.duration = 1.15;
-            pulseScale.autoreverses = YES;
-            // 只呼吸 2 轮后保持静态光点：无限循环会让 GPU 在侧边栏打开期间持续渲染，明显增加发热
-            pulseScale.repeatCount = 2;
-            pulseScale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-            [dot.layer addAnimation:pulseScale forKey:@"lcBreathScale"];
-
-            CABasicAnimation *pulseOpacity = [CABasicAnimation animationWithKeyPath:@"opacity"];
-            pulseOpacity.fromValue = @1.0;
-            pulseOpacity.toValue = @0.55;
-            pulseOpacity.duration = 1.15;
-            pulseOpacity.autoreverses = YES;
-            pulseOpacity.repeatCount = 2;
-            [dot.layer addAnimation:pulseOpacity forKey:@"lcBreathOpacity"];
-        }
         [card addSubview:dot];
         [NSLayoutConstraint activateConstraints:@[
             [dot.widthAnchor constraintEqualToConstant:9.0],
@@ -2508,6 +2435,10 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
 
     [NSLayoutConstraint activateConstraints:@[
         [card.heightAnchor constraintEqualToConstant:56.0],
+        [select.topAnchor constraintEqualToAnchor:card.topAnchor],
+        [select.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+        [select.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [select.trailingAnchor constraintEqualToAnchor:closable ? trailingView.leadingAnchor : card.trailingAnchor],
         [iconView.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:10.0],
         [iconView.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
         [iconView.widthAnchor constraintEqualToConstant:38.0],
@@ -2515,37 +2446,37 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
 
         [textStack.leadingAnchor constraintEqualToAnchor:iconView.trailingAnchor constant:11.0],
         [textStack.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-        [textStack.trailingAnchor constraintLessThanOrEqualToAnchor:trailingView.leadingAnchor constant:-8.0],
+        [textStack.trailingAnchor constraintLessThanOrEqualToAnchor:trailingView.leadingAnchor constant:closable ? 0 : -8.0],
 
-        [trailingView.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-13.0],
+        [trailingView.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:closable ? 0 : -13.0],
         [trailingView.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]
     ]];
 
     objc_setAssociatedObject(card, "LCAppInfoObject", app, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [card addTarget:self action:@selector(handleTileTouchDown:) forControlEvents:UIControlEventTouchDown];
-    [card addTarget:self action:@selector(handleTileTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-    [card addTarget:self action:@selector(handleAppCardTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [select addTarget:self action:@selector(handleTileTouchDown:) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [select addTarget:self action:@selector(handleTileTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+    [select addTarget:self action:@selector(handleAppCardTapped:) forControlEvents:UIControlEventTouchUpInside];
     UILongPressGestureRecognizer *cardLP = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleAppCardLongPressed:)];
     cardLP.minimumPressDuration = 0.35;
-    cardLP.delegate = self;
-    [card addGestureRecognizer:cardLP];
+    [select addGestureRecognizer:cardLP];
     return card;
 }
 
 - (void)handleTileTouchDown:(UIButton *)sender {
-    [UIView animateWithDuration:0.10 animations:^{
-        sender.transform = CGAffineTransformMakeScale(0.91, 0.91);
-    }];
+    if (UIAccessibilityIsReduceMotionEnabled()) return;
+    [UIView animateWithDuration:0.10 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{ sender.transform = CGAffineTransformMakeScale(0.97, 0.97); } completion:nil];
 }
 
 - (void)handleTileTouchUp:(UIButton *)sender {
-    [UIView animateWithDuration:0.22 delay:0 usingSpringWithDamping:0.75 initialSpringVelocity:0.5 options:UIViewAnimationOptionAllowUserInteraction animations:^{
-        sender.transform = CGAffineTransformIdentity;
-    } completion:nil];
+    if (CGAffineTransformIsIdentity(sender.transform)) return;
+    [UIView animateWithDuration:0.20 delay:0 usingSpringWithDamping:0.94 initialSpringVelocity:0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ sender.transform = CGAffineTransformIdentity; } completion:nil];
 }
 
 - (void)handleAppCardTapped:(UIButton *)sender {
-    LCPlusAppInfo *app = objc_getAssociatedObject(sender, "LCAppInfoObject");
+    LCPlusAppInfo *app = objc_getAssociatedObject(sender.superview, "LCAppInfoObject");
     if (app && self.onSelectApp) {
         self.onSelectApp(app);
     }
@@ -2553,25 +2484,17 @@ static BOOL LCShouldOpenDrawer(CGPoint translation, BOOL right) {
 
 - (void)handleAppCardLongPressed:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
-    LCPlusAppInfo *app = objc_getAssociatedObject(gesture.view, "LCAppInfoObject");
+    LCPlusAppInfo *app = objc_getAssociatedObject(gesture.view.superview, "LCAppInfoObject");
     if (app && self.onLongPressApp) {
         self.onLongPressApp(app);
     }
 }
 
 - (void)handleListCloseTapped:(UIButton *)sender {
-    LCPlusAppInfo *app = objc_getAssociatedObject(sender, "LCPlusCloseAppInfo");
+    LCPlusAppInfo *app = objc_getAssociatedObject(sender.superview, "LCAppInfoObject");
     if (app && self.onCloseApp) {
         self.onCloseApp(app);
     }
-}
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    if ([touch.view isKindOfClass:[UIButton class]] &&
-        objc_getAssociatedObject(touch.view, "LCPlusCloseAppInfo")) {
-        return NO;
-    }
-    return YES;
 }
 
 @end
@@ -3582,6 +3505,7 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
 
 static NSMutableSet<NSString *> *LGClosingGuests(void);
 static void LGTrackGuestClose(NSString *uuid);
+static void LGLog(NSString *message);
 
 @interface LCPlusOverlayController : UIViewController
 
@@ -3644,6 +3568,16 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     return MIN(1, MAX(0, (current - translation) / height));
 }
 
+static CGFloat LCDrawerDismissProgress(CGPoint drag, CGFloat width, BOOL right) {
+    CGFloat outward = right ? drag.x : -drag.x;
+    return width > 0 && outward > fabs(drag.y) ? MIN(1, outward / width) : 0;
+}
+
+static BOOL LCDrawerShouldDismiss(CGFloat progress, CGFloat velocity, CGFloat width) {
+    return progress > 0 && width > 0 && velocity > -250 &&
+        progress + MAX(0, velocity) * 0.12 / width >= 0.32;
+}
+
 @implementation LCPlusOverlayController {
     BOOL _isBeadPinnedRight;
     CGFloat _beadCenterYRatio;
@@ -3700,7 +3634,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     if (self.isDrawerOpen) {
         if (CGRectContainsPoint(self.drawerView.frame, viewPoint)) {
             CGPoint p = [self.drawerView convertPoint:point fromView:window];
-            return [self.drawerView hitTest:p withEvent:event];
+            return [self.drawerView hitTest:p withEvent:event] ?: self.dimmingMaskView;
         }
         if (CGRectContainsPoint(self.dimmingMaskView.frame, viewPoint)) {
             return self.dimmingMaskView;
@@ -3988,108 +3922,83 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
 }
 
 - (void)handleMaskPan:(UIPanGestureRecognizer *)gesture {
-    if (gesture.state == UIGestureRecognizerStateBegan) {
-        [self setDrawerOpen:NO animated:YES];
+    if (!self.isDrawerOpen) return;
+    CGPoint drag = [gesture translationInView:self.view];
+    CGFloat width = MAX(1, CGRectGetWidth(self.drawerView.bounds));
+    CGFloat progress = LCDrawerDismissProgress(drag, width, _isBeadPinnedRight);
+    if (gesture.state == UIGestureRecognizerStateBegan || gesture.state == UIGestureRecognizerStateChanged) {
+        if (progress == 0 && self.dimmingMaskView.alpha == 1) return;
+        if (!UIAccessibilityIsReduceMotionEnabled())
+            self.drawerView.transform = CGAffineTransformMakeTranslation((_isBeadPinnedRight ? 1 : -1) * progress * width * 0.55, 0);
+        self.dimmingMaskView.alpha = 1 - progress * 0.8;
+        return;
     }
+    CGFloat speed = [gesture velocityInView:self.view].x * (_isBeadPinnedRight ? 1 : -1);
+    if (gesture.state == UIGestureRecognizerStateEnded && LCDrawerShouldDismiss(progress, speed, width)) {
+        [self setDrawerOpen:NO animated:YES];
+    } else if (self.dimmingMaskView.alpha < 1) {
+        [UIView animateWithDuration:0.22 delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
+                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.drawerView.transform = CGAffineTransformIdentity;
+            self.dimmingMaskView.alpha = 1;
+        } completion:nil];
+    }
+}
+
+- (BOOL)accessibilityPerformEscape {
+    if (!self.isDrawerOpen) return [super accessibilityPerformEscape];
+    [self setDrawerOpen:NO animated:YES];
+    return YES;
 }
 
 - (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated {
     if (_isDrawerOpen == open) return;
     _isDrawerOpen = open;
-
+    BOOL reduce = UIAccessibilityIsReduceMotionEnabled();
+    BOOL edge = [_sharedSidebarStyle isEqual:@"edgeSwipe"];
+    UIView *drawer = self.drawerView;
     if (open) {
         [self refreshAppList];
+        drawer.transform = CGAffineTransformIdentity;
+        [self updateLayoutForCanvasSize:self.view.bounds.size];
+        [drawer layoutIfNeeded];
     }
 
-    CGSize size = self.view.bounds.size;
-    UIEdgeInsets insets = self.view.safeAreaInsets;
-    CGFloat safeTop = insets.top > 0 ? insets.top : 44.0;
-    CGFloat safeBottom = insets.bottom > 0 ? insets.bottom : 34.0;
-    CGFloat anchorY = [self drawerAnchorYForSize:size];
-    CGRect drawer = LCDrawerFrame(size, safeTop, safeBottom, anchorY, _isBeadPinnedRight);
-    CGFloat morphDY = anchorY - CGRectGetMidY(drawer);
-    CGFloat morphDX = self.beadView.center.x - CGRectGetMidX(drawer);
-    CGAffineTransform collapsedTransform = CGAffineTransformConcat(
-        CGAffineTransformMakeScale(0.14, 0.20),
-        CGAffineTransformMakeTranslation(morphDX, morphDY)
-    );
-
-    __weak typeof(self) weakSelf = self;
-    if (open) {
-        self.drawerView.transform = CGAffineTransformIdentity;
-        self.drawerView.frame = drawer;
-        [self.drawerView layoutIfNeeded];
-        self.drawerView.alpha = 0.0;
-        self.drawerView.transform = collapsedTransform;
-        [self.drawerView playEntranceWaveFromRight:_isBeadPinnedRight];
-
-        NSTimeInterval dur = animated ? 0.50 : 0.0;
-        [UIView animateWithDuration:dur
-                              delay:0
-             usingSpringWithDamping:0.68
-              initialSpringVelocity:0.92
-                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
-            weakSelf.dimmingMaskView.alpha = 1.0;
-            weakSelf.drawerView.transform = CGAffineTransformIdentity;
-            weakSelf.beadView.alpha = 0.0;
-            weakSelf.beadView.transform = CGAffineTransformMakeScale(1.55, 1.30);
-        } completion:nil];
-
-        [UIView animateWithDuration:(animated ? 0.18 : 0.0)
-                              delay:0
-                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut
-                         animations:^{
-            weakSelf.drawerView.alpha = 1.0;
-        } completion:nil];
-    } else {
-        // 折叠收起：无回弹平滑加速吸入边缘，前半程保持可见以便看清缩放吸入轨迹，后半程干脆隐去
-        NSTimeInterval collapseDur = animated ? 0.28 : 0.0;
-        [UIView animateWithDuration:collapseDur
-                              delay:0
-                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn
-                         animations:^{
-            weakSelf.dimmingMaskView.alpha = 0.0;
-            weakSelf.drawerView.transform = collapsedTransform;
-        } completion:^(BOOL finished) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf && !strongSelf.isDrawerOpen) {
-                strongSelf.drawerView.alpha = 0.0;
-                strongSelf.drawerView.transform = CGAffineTransformIdentity;
-                [strongSelf updateLayoutForCanvasSize:strongSelf.view.bounds.size];
-            }
-        }];
-
-        [UIView animateWithDuration:(animated ? 0.16 : 0.0)
-                              delay:(animated ? 0.11 : 0.0)
-                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseIn
-                         animations:^{
-            weakSelf.drawerView.alpha = 0.0;
-        } completion:nil];
-
-        // 抽屉即将没入边缘时，液态边框弹性接住并回弹归位
-        self.beadView.transform = CGAffineTransformMakeScale(1.38, 1.22);
-        [UIView animateWithDuration:(animated ? 0.34 : 0.0)
-                              delay:(animated ? 0.14 : 0.0)
-             usingSpringWithDamping:0.62
-              initialSpringVelocity:0.80
-                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
-            weakSelf.beadView.alpha = self->_sharedCollapsedOpacity;
-            weakSelf.beadView.transform = CGAffineTransformIdentity;
-        } completion:nil];
+    CGAffineTransform collapsed = CGAffineTransformIdentity;
+    if (!reduce) {
+        CGFloat x = self.beadView.center.x - drawer.center.x;
+        CGFloat y = [self drawerAnchorYForSize:self.view.bounds.size] - drawer.center.y;
+        collapsed = edge ? CGAffineTransformMakeTranslation((_isBeadPinnedRight ? 1 : -1) * (drawer.bounds.size.width + 10), 0)
+                         : CGAffineTransformMake(0.22, 0, 0, 0.24, x, y);
     }
+    // Keep the list together. A reversal continues from the current presentation.
+    if (open && ![drawer.layer animationForKey:@"transform"]) drawer.transform = collapsed;
+    drawer.accessibilityViewIsModal = open;
+    NSTimeInterval duration = !animated ? 0 : reduce ? 0.15 : open ? 0.34 : 0.24;
+    [UIView animateWithDuration:duration delay:0 usingSpringWithDamping:open && !reduce ? 0.94 : 1
+          initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.dimmingMaskView.alpha = drawer.alpha = open ? 1 : 0;
+        drawer.transform = open ? CGAffineTransformIdentity : collapsed;
+        self.beadView.alpha = open ? 0 : self->_sharedCollapsedOpacity;
+    } completion:^(BOOL finished) {
+        if (self.isDrawerOpen != open) return;
+        if (!open) {
+            drawer.transform = CGAffineTransformIdentity;
+            [self updateLayoutForCanvasSize:self.view.bounds.size];
+        }
+        if (finished && UIAccessibilityIsVoiceOverRunning())
+            UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, open ? drawer : nil);
+    }];
 }
 
 - (void)refreshAppList {
     NSString *runningFolder = [LCPlus currentGuestFolderName].lastPathComponent;
-    NSString *foregroundUUID = nil;
-    NSMutableSet<NSString *> *runningUUIDs = [NSMutableSet set];
-    if (gIsMultitaskHostMode) {
-        UIViewController *topDVC = [self topmostVisibleDecoratedSceneVC];
-        foregroundUUID = LCWindowUUID(topDVC);
-        [runningUUIDs addObjectsFromArray:[[LCPlus runningMultitaskDataUUIDs] allObjects]];
-    }
+    UIViewController *window = gIsMultitaskHostMode ? [self topmostVisibleDecoratedSceneVC] : nil;
+    NSString *foregroundUUID = LCWindowUUID(window);
+    NSMutableSet<NSString *> *runningUUIDs = gIsMultitaskHostMode ?
+        [[LCPlus runningMultitaskDataUUIDs] mutableCopy] : [NSMutableSet set];
     // 已发起关闭的窗口会短暂残留，先隐藏其运行态，避免关闭按钮点第二次才消失。
     [runningUUIDs minusSet:LGClosingGuests()];
     if (foregroundUUID.length && ![runningUUIDs containsObject:foregroundUUID]) foregroundUUID = nil;
@@ -4100,14 +4009,11 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     [self.drawerView setAutoRotateRowHidden:gIsMultitaskHostMode];
     [self.drawerView setAutoRotateEnabled:LCLoadForceAutoRotateForFolder(runningFolder)];
     CGFloat currentScale = gIsMultitaskHostMode ? 1.0 : LCLoadScreenScaleForFolder(runningFolder);
-    if (gIsMultitaskHostMode) {
-        if (foregroundUUID.length) {
-            UIViewController *window = [self topmostVisibleDecoratedSceneVC];
-            LCRestoreGuestScale(window, foregroundUUID);
-            NSNumber *value = LCSharedFolderNumberMap(@"multitaskScales")[foregroundUUID];
-            @try { value = [window valueForKey:@"scaleRatio"] ?: value; } @catch (__unused NSException *e) {}
-            if (value.doubleValue >= 0.5 && value.doubleValue <= 2) currentScale = value.doubleValue;
-        }
+    if (foregroundUUID.length) {
+        LCRestoreGuestScale(window, foregroundUUID);
+        NSNumber *value = LCSharedFolderNumberMap(@"multitaskScales")[foregroundUUID];
+        @try { value = [window valueForKey:@"scaleRatio"] ?: value; } @catch (__unused NSException *e) {}
+        if (value.doubleValue >= 0.5 && value.doubleValue <= 2) currentScale = value.doubleValue;
     }
     [self.drawerView setScreenScale:currentScale];
     [self.drawerView setPiPActive:[[LCPictureInPictureManager sharedManager] isPiPActive]];
@@ -4161,7 +4067,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         NSString *docs = [LCPlus realHostDocumentsDirectory];
         NSString *plistPath = [[docs stringByAppendingPathComponent:@"Applications"] stringByAppendingPathComponent:[app.folderName stringByAppendingPathComponent:@"LCAppInfo.plist"]];
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-        targetUUID = info[@"LCDataUUID"] ?: @"";
+        targetUUID = LCAppContainer(info);
     }
     if (!targetUUID.length || ![LCPlus closeRunningGuestWithDataUUID:targetUUID]) {
         [self refreshAppList];
@@ -4173,6 +4079,7 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         }
         return;
     }
+    LGLog(@"Sidebar close requested");
     LGTrackGuestClose(targetUUID);
     [self refreshAppList];
 }
@@ -4234,6 +4141,27 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
     return targetCollapsed;
 }
 
+// Only explicit LCContainers entries are selectable. LCDataUUID can be stale.
+static UIAlertController *LCContainerPicker(NSDictionary *meta, NSString *name, void (^select)(NSString *)) {
+    NSArray *names = LCExplicitContainerNames(meta);
+    if (names && names.count <= 1) return nil;
+    UIAlertController *picker = [UIAlertController alertControllerWithTitle:names ? @"选择数据容器" : @"容器列表不完整"
+        message:names ? name : @"请在 LC 原生应用设置中检查数据容器。" preferredStyle:UIAlertControllerStyleAlert];
+    NSMutableSet *seen = [NSMutableSet new];
+    for (NSDictionary *row in names ? meta[@"LCContainers"] : nil) {
+        NSString *folder = row[@"folderName"];
+        if ([seen containsObject:folder]) continue;
+        [seen addObject:folder];
+        NSString *label = row[@"name"];
+        NSString *title = [label isKindOfClass:NSString.class] && label.length && ![label isEqual:folder]
+            ? [NSString stringWithFormat:@"%@ · %@", label, folder] : folder;
+        [picker addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) { select(folder); }]];
+    }
+    [picker addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    return picker;
+}
+
 - (void)handleAppSelected:(LCPlusAppInfo *)app {
     if (!gIsMultitaskHostMode) {
         NSString *runningFolder = [LCPlus currentGuestFolderName];
@@ -4245,8 +4173,36 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
         }
     }
 
+    if (app.bundleURL) {
+        NSURL *url = [app.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
+        BOOL exists = NO;
+        NSDictionary *meta = LCAppPlist(url, &exists);
+        if ((exists && !meta) || !LCAppPlist([app.bundleURL URLByAppendingPathComponent:@"Info.plist"], NULL)) {
+            [self refreshAppList];
+            return;
+        }
+        if (!app.dataUUID.length || ![LCExplicitContainerNames(meta) containsObject:app.dataUUID])
+            app.dataUUID = LCAppContainer(meta) ?: @"";
+        if (!app.dataUUID.length) {
+            __weak typeof(self) weakSelf = self;
+            UIAlertController *picker = LCContainerPicker(meta, app.name, ^(NSString *folder) {
+                NSDictionary *current = LCAppPlist(url, NULL);
+                if (![LCExplicitContainerNames(current) containsObject:folder]) { [weakSelf refreshAppList]; return; }
+                app.dataUUID = folder;
+                [weakSelf handleAppSelected:app];
+            });
+            if (picker) { [self presentViewController:picker animated:YES completion:nil]; return; }
+        }
+    }
     [self setDrawerOpen:NO animated:YES];
-    [LCPlus presentTransitionAndSwitchToApp:app completion:nil];
+    __weak typeof(self) weakSelf = self;
+    [LCPlus presentTransitionAndSwitchToApp:app completion:^(BOOL finished) {
+        if (finished || !weakSelf || weakSelf.presentedViewController) return;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法切换应用"
+            message:@"无法确认数据容器，请在 LC 中检查应用设置后重试。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [weakSelf presentViewController:alert animated:YES completion:nil];
+    }];
 }
 
 @end
@@ -4276,6 +4232,16 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
 @property (nonatomic, assign) BOOL isSetup;
 @end
 
+// Mirror LCUtils.launchMultitaskGuestApp. A stored mode alone is not enough on iPhone.
+static BOOL LCUsesNativeWindows(void) {
+    if (@available(iOS 16.1, *)) {
+        if (!UIApplication.sharedApplication.supportsMultipleScenes) return NO;
+        NSUserDefaults *shared = LGGet(NSUserDefaults.class, @"lcSharedDefaults");
+        return [shared integerForKey:@"LCMultitaskMode"] == 1;
+    }
+    return NO;
+}
+
 @implementation LCPlus
 
 + (instancetype)sharedManager {
@@ -4295,14 +4261,14 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
                                       appName:(NSString *)appName
                                      dataUUID:(nullable NSString *)dataUUID
                                         isJIT:(BOOL)isJIT {
-    if (folderName.length == 0) return NO;
+    if (!folderName.length || !dataUUID.length) return NO;
 
     Class lcUtilsCls = LCFindHostClass(@"LCUtils");
     SEL launchSel = NSSelectorFromString(@"launchMultitaskGuestApp:completionHandler:");
     if (!lcUtilsCls || ![lcUtilsCls respondsToSelector:launchSel]) return NO;
 
     [self syncLaunchSelectionToHost:folderName
-                           dataUUID:dataUUID ?: @""
+                           dataUUID:dataUUID
                               isJIT:isJIT];
     void (^cb)(NSNumber *, NSError *) = ^(NSNumber *pid, NSError *error) {
         if (error) NSLog(@"[LCPlus] ⚠️ 多任务启动失败: %@", error.localizedDescription);
@@ -4373,12 +4339,15 @@ static CGFloat LCEdgeOriginRatio(CGFloat current, CGFloat translation, CGFloat h
 }
 
 static UIWindow *LCSidebarHostWindow(void) {
+    if (LCUsesNativeWindows()) return nil;
     // The dock's window can differ from the key window during a presentation.
     id dock = LGGet(LCFindHostClass(@"MultitaskDockManager"), @"shared");
     UIView *host = LGGet(dock, @"windowHostingView");
     UIWindow *window = [host isKindOfClass:UIView.class] ? host.window : nil;
     if (window && !window.hidden && window.windowScene.activationState == UISceneActivationStateForegroundActive)
         return window;
+    // Another foreground scene may be a native guest, not the LC host.
+    if (UIApplication.sharedApplication.supportsMultipleScenes && [host isKindOfClass:UIView.class]) return nil;
     UIWindow *fallback = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
@@ -4392,6 +4361,8 @@ static UIWindow *LCSidebarHostWindow(void) {
 }
 
 - (void)performSetup {
+    // A delayed setup can outlive the last virtual window.
+    if (!gIsMultitaskHostMode && ![LCPlus isContainerGuestRunning]) return;
     if (self.isSetup) {
         [self ensureWindowAttached];
         return;
@@ -4459,13 +4430,14 @@ static UIWindow *LCSidebarHostWindow(void) {
 
 - (void)ensureWindowAttached {
     if (self.hostOverlayView) {
-        UIWindow *targetWin = LCSidebarHostWindow();
-        if (targetWin && self.hostOverlayView.superview != targetWin) {
+        UIWindow *targetWin = gIsMultitaskHostMode ? LCSidebarHostWindow() : nil;
+        self.hostOverlayView.hidden = !targetWin;
+        if (!targetWin) return;
+        if (self.hostOverlayView.superview != targetWin) {
             [self.hostOverlayView removeFromSuperview];
             self.hostOverlayView.frame = targetWin.bounds;
             [targetWin addSubview:self.hostOverlayView];
         }
-        self.hostOverlayView.hidden = NO;
         if (self.hostOverlayView.superview) {
             self.hostOverlayView.frame = self.hostOverlayView.superview.bounds;
             [self.hostOverlayView.superview bringSubviewToFront:self.hostOverlayView];
@@ -4562,6 +4534,7 @@ static UIWindow *LCSidebarHostWindow(void) {
                                                                       dataUUID:dataUUID
                                                                           icon:icon
                                                                   isJITEnabled:isJIT];
+        info.bundleURL = record.url;
         info.singleGuestActive = [item isEqual:activeFolder];
         info.bundleIdentifier = [plist[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? plist[@"CFBundleIdentifier"] : @"";
         if (includeBlocked && !runningUUIDs) {
@@ -4817,7 +4790,6 @@ static void LCActivateGuestWindow(UIViewController *vc) {
                                                           userActivity:nil
                                                                options:nil
                                                          errorHandler:nil];
-        [[LCPlus sharedManager] ensureWindowAttached];
         return YES;
     }
 
@@ -4860,12 +4832,9 @@ static void LCActivateGuestWindow(UIViewController *vc) {
                 appPath = [appPath stringByAppendingString:@".app"];
                 resolvedFolder = [resolvedFolder stringByAppendingString:@".app"];
             }
-            NSString *finalUUID = app.dataUUID ?: @"";
-            if (!finalUUID.length && appPath.length) {
-                NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
-                finalUUID = lcInfo[@"LCDataUUID"] ?: @"";
-            }
-
+            // The sidebar already resolved the active container, including shared apps.
+            // Never resurrect a stale LCDataUUID when the host explicitly has no containers.
+            NSString *finalUUID = app.dataUUID;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (completion) completion(YES);
                 // 1. 若多任务舞台中已存在该应用窗口，完整恢复（含 alpha/transform/PiP）并置顶
@@ -4889,17 +4858,9 @@ static void LCActivateGuestWindow(UIViewController *vc) {
                                             stillUsing = ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(mmCls, isUsingSel, finalUUID);
                                         }
                                         if (stillUsing && [uuid isEqualToString:finalUUID]) {
-                                            BOOL isCurrentlyVisible = (!vc.view.hidden && vc.view.alpha > 0.1);
-                                            BOOL isTopmostVisible = NO;
-                                            if (isCurrentlyVisible && vc.view.superview) {
-                                                for (UIView *sib in [vc.view.superview.subviews reverseObjectEnumerator]) {
-                                                    if (sib.hidden || sib.alpha < 0.1) continue;
-                                                    isTopmostVisible = (sib == vc.view);
-                                                    break;
-                                                }
-                                            }
-                                            if (isCurrentlyVisible && isTopmostVisible) {
+                                            if (LCFrontWindowVisible(vc.view)) {
                                                 // 已在最前台：点击切换到后台（最小化）
+                                                LGLog(@"Sidebar minimize requested");
                                                 SEL minSel = NSSelectorFromString(@"minimizeWindow");
                                                 if ([vc respondsToSelector:minSel]) {
                                                     [vc performSelector:minSel];
@@ -4930,25 +4891,15 @@ static void LCActivateGuestWindow(UIViewController *vc) {
                                                                               userActivity:nil
                                                                                    options:nil
                                                                              errorHandler:nil];
-                            [[LCPlus sharedManager] ensureWindowAttached];
                             return;
                         }
                     }
                 }
-                // 2. 未打开则先写入 selected / selectedContainer，再直接调用原版 LCUtils.launchMultitaskGuestApp:completionHandler:
-                [self syncLaunchSelectionToHost:resolvedFolder dataUUID:finalUUID isJIT:app.isJITEnabled];
-                Class lcUtilsCls = LCFindHostClass(@"LCUtils");
-                SEL launchSel = NSSelectorFromString(@"launchMultitaskGuestApp:completionHandler:");
-                if (lcUtilsCls && [lcUtilsCls respondsToSelector:launchSel]) {
-                    void (^cb)(NSNumber *, NSError *) = ^(NSNumber *pid, NSError *error) {
-                        if (error) {
-                            NSLog(@"[LCPlus] ⚠️ 多任务启动失败: %@", error.localizedDescription);
-                        }
-                    };
-                    ((void (*)(id, SEL, NSString *, id))objc_msgSend)(lcUtilsCls, launchSel, app.name ?: resolvedFolder, cb);
-                    return;
-                }
-                NSURL *url = LCGuestLaunchURL(@"livecontainer", resolvedFolder, nil, NO);
+                if ([self launchGuestInMultitaskWithFolderName:resolvedFolder appName:app.name
+                                                     dataUUID:finalUUID isJIT:app.isJITEnabled]) return;
+                // Only LC's runApp creates and registers the first container.
+                NSString *scheme = LGGet(NSClassFromString(@"LCUtils"), @"appUrlScheme") ?: @"livecontainer";
+                NSURL *url = LCGuestLaunchURL(scheme, resolvedFolder, finalUUID, NO);
                 if (url) {
                     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
                 }
@@ -4970,18 +4921,30 @@ static void LCActivateGuestWindow(UIViewController *vc) {
         }
 
         NSString *finalUUID = app.dataUUID;
-        if (!finalUUID.length && appPath.length) {
-            NSString *lcAppInfoPath = [appPath stringByAppendingPathComponent:@"LCAppInfo.plist"];
-            NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:lcAppInfoPath];
-            finalUUID = lcInfo[@"LCDataUUID"] ?: @"";
-        }
         if (!finalUUID.length) {
-            finalUUID = [NSUUID UUID].UUIDString;
-            if (appPath.length) {
-                NSString *lcAppInfoPath = [appPath stringByAppendingPathComponent:@"LCAppInfo.plist"];
-                NSMutableDictionary *mutableLCInfo = [NSMutableDictionary dictionaryWithContentsOfFile:lcAppInfoPath] ?: [NSMutableDictionary dictionary];
-                mutableLCInfo[@"LCDataUUID"] = finalUUID;
-                [mutableLCInfo writeToFile:lcAppInfoPath atomically:YES];
+            NSURL *bundle = app.bundleURL ?: (appPath.length ? [NSURL fileURLWithPath:appPath] : nil);
+            NSURL *url = [bundle URLByAppendingPathComponent:@"LCAppInfo.plist"];
+            BOOL exists = NO;
+            NSDictionary *meta = LCAppPlist(url, &exists);
+            finalUUID = LCAppContainer(meta);
+            if (!finalUUID.length) {
+                // A guest cannot call the host's runApp. Keep the legacy first-launch
+                // path only for a genuinely new profile; never overwrite unreadable metadata.
+                NSArray *names = LCExplicitContainerNames(meta);
+                if (!bundle || ![fm fileExistsAtPath:bundle.path] || (exists && !meta) || !names || names.count) {
+                    if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+                    return;
+                }
+                finalUUID = NSUUID.UUID.UUIDString;
+                NSMutableDictionary *updated = meta.mutableCopy ?: [NSMutableDictionary new];
+                // LC migrates a legacy UUID only when its container array is absent.
+                // The checks above exclude malformed and non-empty arrays.
+                [updated removeObjectForKey:@"LCContainers"];
+                updated[@"LCDataUUID"] = finalUUID;
+                if (![updated writeToURL:url atomically:YES]) {
+                    if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+                    return;
+                }
             }
         }
 
@@ -5386,6 +5349,7 @@ static void LCActivateMultitaskHostSwitcherIfNeeded(BOOL active) {
 }
 
 static void LCHideLCMultitaskDockWindow(id dockMgr) {
+    if (LCUsesNativeWindows()) return;
     UIView *windowHostingView = nil;
     if (dockMgr) {
         @try {
@@ -5441,8 +5405,10 @@ static BOOL LCIsHostCurrentlyMultitasking(id *outDockMgr) {
     if (dockMgr) {
         @try {
             UIView *hostView = [dockMgr valueForKey:@"windowHostingView"];
-            if ([hostView isKindOfClass:[UIView class]] && hostView.subviews.count > 0) {
-                return YES;
+            if ([hostView isKindOfClass:UIView.class]) {
+                if (hostView.subviews.count) return YES;
+                // isMultitasking also counts native sessions left open after switching modes.
+                if (UIApplication.sharedApplication.supportsMultipleScenes) return NO;
             }
         } @catch (__unused NSException *e) {}
     }
@@ -5475,7 +5441,7 @@ static void hook_Window_didAddSubview(UIWindow *self, SEL _cmd, UIView *subview)
     if (virtualHostCls && [subview isKindOfClass:virtualHostCls]) return;
 
     NSString *subClsName = NSStringFromClass([subview class]);
-    if ([subClsName containsString:@"UIHostingView"]) {
+    if ([subClsName containsString:@"UIHostingView"] && !LCUsesNativeWindows()) {
         CGFloat screenW = MAX(self.bounds.size.width, 1.0);
         if (subview.bounds.size.width <= screenW * 0.55) {
             // 第一时间同步隐藏，避免原生多任务 Dock 闪现
@@ -5483,6 +5449,7 @@ static void hook_Window_didAddSubview(UIWindow *self, SEL _cmd, UIView *subview)
             subview.alpha = 0.0;
             subview.userInteractionEnabled = NO;
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (LCUsesNativeWindows()) return;
                 subview.hidden = YES;
                 subview.alpha = 0.0;
                 subview.userInteractionEnabled = NO;
@@ -5547,10 +5514,13 @@ static void hook_DecoratedVC_updateVerticalConstraints(id self, SEL _cmd) {
     LCApplyHiddenMultitaskWindowBarToDVC(self);
 }
 
+static void LCInstallWindowCloseHooks(Class cls);
+
 static void LCInstallHideMultitaskWindowBarHooksIfNeeded(void) {
     if (gHideMultitaskWindowBarHooksInstalled) return;
     Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
     if (!dvcCls) return;
+    LCInstallWindowCloseHooks(dvcCls);
     Method m = class_getInstanceMethod(dvcCls, NSSelectorFromString(@"updateVerticalConstraints"));
     if (!m) return;
     if (method_getImplementation(m) == (IMP)hook_DecoratedVC_updateVerticalConstraints) {
@@ -5596,6 +5566,10 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                 return;
             }
             if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+                return;
+            }
+            if (LCUsesNativeWindows()) {
+                if (gIsMultitaskHostMode) LCActivateMultitaskHostSwitcherIfNeeded(NO);
                 return;
             }
             // 每 2 秒做一次重活（导航栏按钮扫描 / Dock 隐藏 / 自动最大化），其余 tick 只做轻量状态检查
@@ -5716,12 +5690,11 @@ static BOOL LCDesktopShortcutConsume(NSURL *url) {
         if (homeEnv) {
             NSString *plistPath = [NSString stringWithFormat:@"%s/Documents/Applications/%@/LCAppInfo.plist", homeEnv, folder];
             NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-            if ([info[@"LCDataUUID"] isKindOfClass:[NSString class]]) {
-                dataUUID = info[@"LCDataUUID"];
-            }
+            dataUUID = LCAppContainer(info);
         }
     }
 
+    if (!dataUUID.length) return NO; // Let LC handle first launch without a stale selection.
     NSLog(@"[LCPlus] ⚡️ 桌面快捷方式直达切换: %@ (uuid=%@)", folder, dataUUID ?: @"");
     LCDesktopShortcutDispatching = YES;
     [LCPlus syncLaunchSelectionToHost:folder dataUUID:(dataUUID ?: @"") isJIT:NO];
@@ -5990,7 +5963,7 @@ static NSArray *LGMoveAcrossFolderPage(NSArray *members, id item, NSInteger dire
     return next;
 }
 
-static CGAffineTransform LGFolderCollapse(CGRect card, CGRect icon) {
+static CGAffineTransform LGCollapseToIcon(CGRect card, CGRect icon) {
     if (CGRectIsEmpty(card) || CGRectIsEmpty(icon) ||
         icon.size.width >= card.size.width || icon.size.height >= card.size.height)
         return CGAffineTransformIdentity;
@@ -6050,9 +6023,9 @@ static void LGInteractionFeedback(UIView *view) {
     if (!view.window || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     UIImpactFeedbackGenerator *feedback;
     if (@available(iOS 17.5, *)) {
-        feedback = [UIImpactFeedbackGenerator feedbackGeneratorWithStyle:UIImpactFeedbackStyleHeavy forView:view];
+        feedback = [UIImpactFeedbackGenerator feedbackGeneratorWithStyle:UIImpactFeedbackStyleMedium forView:view];
     } else {
-        feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+        feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
     }
     [feedback impactOccurred];
 }
@@ -6179,6 +6152,8 @@ static BOOL LGSaveBackgroundImage(UIImage *image) {
 }
 
 @interface LGEntry : NSObject
+@property(nonatomic, copy) NSString *originalBundleId;
+@property(nonatomic, readonly) NSString *sourceBundleId;
 @property(nonatomic, strong) NSURL *url;
 @property(nonatomic, copy) NSString *name;
 @property(nonatomic, copy) NSString *originalName;
@@ -6202,7 +6177,16 @@ static BOOL LGSaveBackgroundImage(UIImage *image) {
 @property(nonatomic) BOOL hidden;
 @end
 @implementation LGEntry
+- (NSString *)sourceBundleId { return self.originalBundleId ?: self.bundleId; }
 @end
+
+// LC spells this key "Orignal". Missing metadata on a masked app must not
+// associate it with the host or with other apps using the same host ID.
+static NSString *LGOriginalBundleID(NSDictionary *meta) {
+    if (![meta[@"doUseLCBundleId"] boolValue]) return nil;
+    id original = meta[@"LCOrignalBundleIdentifier"];
+    return [original isKindOfClass:NSString.class] ? original : @"";
+}
 
 static NSString *LGAppKey(BOOL shared, NSString *bundleId, NSString *folder) {
     return [NSString stringWithFormat:@"%@:%@:%@", shared ? @"shared" : @"local", bundleId ?: @"", folder];
@@ -6819,8 +6803,9 @@ static NSArray<LGEntry *> *LGReadApps(BOOL includeHidden) {
         entry.url = record.url;
         entry.folder = record.folderName;
         entry.bundleId = info[@"CFBundleIdentifier"];
-        id nativeID = [meta[@"doUseLCBundleId"] boolValue] ? meta[@"LCOrignalBundleIdentifier"] : entry.bundleId;
-        entry.nativeSortID = [NSString stringWithFormat:@"%@:%@", nativeID ?: @"Unknown", entry.folder];
+        entry.originalBundleId = LGOriginalBundleID(meta);
+        NSString *nativeID = entry.sourceBundleId;
+        entry.nativeSortID = [NSString stringWithFormat:@"%@:%@", nativeID.length ? nativeID : @"Unknown", entry.folder];
         if ([meta[@"lastLaunched"] isKindOfClass:NSDate.class]) entry.lastLaunched = meta[@"lastLaunched"];
         if ([meta[@"installationDate"] isKindOfClass:NSDate.class]) entry.installedAt = meta[@"installationDate"];
         entry.version = [info[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? info[@"CFBundleShortVersionString"] : (([info[@"CFBundleVersion"] isKindOfClass:NSString.class]) ? info[@"CFBundleVersion"] : @"");
@@ -6853,6 +6838,20 @@ static BOOL LGSourceHasUpdateForEntry(LGSourceApp *source, LGEntry *installed) {
         return LGCompareVersions(source.latestVersion.buildVersion, installed.buildVersion) == NSOrderedDescending;
     }
     return NO;
+}
+
+static NSDictionary *LGInstalledBySourceID(NSArray<LGEntry *> *entries, BOOL unlocked) {
+    NSMutableDictionary<NSString *, LGEntry *> *map = [NSMutableDictionary dictionary];
+    for (LGEntry *entry in entries) {
+        if (entry.hidden && !unlocked) continue;
+        NSString *identifier = entry.sourceBundleId;
+        if (!identifier.length) continue;
+        LGEntry *existing = map[identifier];
+        if (!existing || LGCompareRelease(entry.version, entry.buildVersion, existing.version, existing.buildVersion) == NSOrderedDescending) {
+            map[identifier] = entry;
+        }
+    }
+    return map;
 }
 
 // The source manager already sorts by name. Build the store sections once per snapshot.
@@ -6909,7 +6908,7 @@ static NSString *LGInstallIconKey(NSString *bundle, NSArray<LGEntry *> *entries,
     if (!bundle.length) return nil;
     NSString *key = nil;
     for (LGEntry *entry in entries) {
-        if (![entry.bundleId isEqual:bundle]) continue;
+        if (![entry.sourceBundleId isEqual:bundle]) continue;
         if (selected) {
             if ([LGCustomizationKey(entry) isEqual:LGCustomizationKey(selected)]) return LGCustomizationKey(entry);
             continue;
@@ -6939,7 +6938,7 @@ static BOOL LGMatchesRelease(LGSourceApp *target, NSString *identifier, NSString
 
 static BOOL LGInstalledReleaseFound(LGSourceApp *target, NSArray<LGEntry *> *entries) {
     for (LGEntry *entry in entries)
-        if (LGMatchesRelease(target, entry.bundleId, entry.version, entry.buildVersion)) return YES;
+        if (LGMatchesRelease(target, entry.sourceBundleId, entry.version, entry.buildVersion)) return YES;
     return NO;
 }
 
@@ -6949,7 +6948,10 @@ static BOOL LGReleaseOnDisk(LGSourceApp *target, NSArray<NSURL *> *roots) {
             options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
             if (![url.pathExtension isEqual:@"app"]) continue;
             NSDictionary *info = LCAppPlist([url URLByAppendingPathComponent:@"Info.plist"], NULL);
-            if (LGMatchesRelease(target, info[@"CFBundleIdentifier"], info[@"CFBundleShortVersionString"] ?: info[@"CFBundleVersion"],
+            if (!info) continue;
+            NSDictionary *meta = LCAppPlist([url URLByAppendingPathComponent:@"LCAppInfo.plist"], NULL);
+            NSString *identifier = LGOriginalBundleID(meta) ?: info[@"CFBundleIdentifier"];
+            if (LGMatchesRelease(target, identifier, info[@"CFBundleShortVersionString"] ?: info[@"CFBundleVersion"],
                                  info[@"CFBundleVersion"])) return YES;
         }
     }
@@ -7003,7 +7005,7 @@ static NSString *LGNewInstallKey(NSString *identifier, NSDictionary *before, NSD
     NSString *match = nil;
     for (NSString *key in after) {
         LGEntry *entry = after[key];
-        if (![entry.bundleId isEqual:identifier] || before[key]) continue;
+        if (![entry.sourceBundleId isEqual:identifier] || before[key]) continue;
         if (match || entry.hidden) return nil;
         match = key;
     }
@@ -7529,33 +7531,6 @@ static UIImage *LGCloseBadgeImage(CGFloat diameter) {
     }] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
-// Emerald light with a breathing halo, same language as the floating-menu tweak.
-static UIView *LGRunningLight(CGFloat size) {
-    UIView *light = [[UIView alloc] initWithFrame:CGRectMake(0, 0, size, size)];
-    light.userInteractionEnabled = NO;
-    UIView *halo = [[UIView alloc] initWithFrame:CGRectInset(light.bounds, 1, 1)];
-    halo.layer.cornerRadius = CGRectGetWidth(halo.bounds) * 0.5;
-    halo.backgroundColor = [UIColor colorWithRed:0.16 green:0.79 blue:0.41 alpha:0.28];
-    [light addSubview:halo];
-    CGFloat coreSize = MAX(5, MIN(7, size * 0.5));
-    UIView *core = [[UIView alloc] initWithFrame:CGRectMake((size - coreSize) * 0.5, (size - coreSize) * 0.5, coreSize, coreSize)];
-    core.backgroundColor = [UIColor colorWithRed:0.19 green:0.88 blue:0.47 alpha:1];
-    core.layer.cornerRadius = coreSize * 0.5;
-    [light addSubview:core];
-    if (!UIAccessibilityIsReduceMotionEnabled()) {
-        CABasicAnimation *breath = [CABasicAnimation animationWithKeyPath:@"opacity"];
-        breath.fromValue = @0.18;
-        breath.toValue = @0.78;
-        breath.duration = 1.85;
-        breath.autoreverses = YES;
-        breath.repeatCount = HUGE_VALF;
-        breath.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        [halo.layer addAnimation:breath forKey:@"lg.running.breath"];
-    }
-    return light;
-}
-
-
 #pragma mark - 应用商店
 
 typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates };
@@ -7599,16 +7574,7 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates };
 }
 
 - (void)updateInstalledFromEntries:(NSArray<LGEntry *> *)entries {
-    NSMutableDictionary<NSString *, LGEntry *> *map = [NSMutableDictionary dictionary];
-    for (LGEntry *entry in entries) {
-        if (entry.hidden && !LGSessionHiddenUnlocked) continue;
-        if (![entry.bundleId isKindOfClass:NSString.class] || !entry.bundleId.length) continue;
-        LGEntry *existing = map[entry.bundleId];
-        if (!existing || LGCompareRelease(entry.version, entry.buildVersion, existing.version, existing.buildVersion) == NSOrderedDescending) {
-            map[entry.bundleId] = entry;
-        }
-    }
-    self.installedByBundleId = map;
+    self.installedByBundleId = LGInstalledBySourceID(entries, LGSessionHiddenUnlocked);
 }
 
 - (void)refreshSources:(id)sender {
@@ -7926,7 +7892,12 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates };
         _lock.layer.cornerRadius = 9;
         _lock.clipsToBounds = YES;
         _lock.hidden = YES;
-        _runningLight = LGRunningLight(12);
+        _runningLight = [UIView new];
+        _runningLight.userInteractionEnabled = NO;
+        _runningLight.backgroundColor = UIColor.systemGreenColor;
+        _runningLight.layer.cornerRadius = 5;
+        _runningLight.layer.borderWidth = 1.5;
+        _runningLight.layer.borderColor = UIColor.whiteColor.CGColor;
         _runningLight.hidden = YES;
         _closeBadge = [UIButton buttonWithType:UIButtonTypeCustom];
         [_closeBadge setImage:LGCloseBadgeImage(19) forState:UIControlStateNormal];
@@ -7973,11 +7944,7 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates };
         mini.layer.cornerRadius = mini.bounds.size.width * 0.224;
     }
     _lock.frame = CGRectMake(iconRight-19, iconBottom-19, 18, 18);
-    // Running light hugs the icon's bottom-right; the close X sits on the top-right so
-    // the two never overlap.
-    CGFloat lightSize = 12;
-    _runningLight.frame = CGRectMake(iconRight-lightSize-1,
-                                     iconBottom-lightSize-1, lightSize, lightSize);
+    _runningLight.frame = CGRectMake(_locked ? iconLeft + 2 : iconRight - 12, iconBottom - 12, 10, 10);
     CGFloat badgeSize = 24;
     _closeBadge.frame = CGRectMake(iconRight-badgeSize+4,
                                    iconTop-5, badgeSize, badgeSize);
@@ -8068,6 +8035,7 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates };
 - (void)lgShowIcon:(UIImage *)image animated:(BOOL)animated {
     if (!image || self.icon.image == image) return;
     void (^update)(void) = ^{ self.icon.backgroundColor = UIColor.clearColor; self.icon.image = image; };
+    [self.icon.layer removeAnimationForKey:@"lg.icon.contents"];
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         CATransition *fade = [CATransition animation];
         fade.type = kCATransitionFade;
@@ -8636,7 +8604,7 @@ static void LGObserveImport(NSProgress *progress);
         }
     }
     UIEdgeInsets safe = self.view.safeAreaInsets;
-    if ([self lgHoldHeader] && self.lastTopInset > 0 &&
+    if ((self.folderCard || [self lgHoldHeader]) && self.lastTopInset > 0 &&
         CGSizeEqualToSize(self.panel.bounds.size, self.view.bounds.size)) return;
     CGFloat top = [self lgTopInset];
     if (fabs(top - self.lastTopInset) >= 1 || !UIEdgeInsetsEqualToEdgeInsets(safe, self.lastSafeInsets)) {
@@ -8649,8 +8617,9 @@ static void LGObserveImport(NSProgress *progress);
     // translucent tab bar); interactive content stays inside the safe area.
     UIEdgeInsets safe = self.view.safeAreaInsets;
     CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
+    if (w <= 0 || h <= 0) return; // A detached host must not erase the last stable geometry.
     BOOL sameSize = self.lastTopInset > 0 && CGSizeEqualToSize(self.panel.bounds.size, self.view.bounds.size);
-    BOOL transitioning = self.navigationController.transitionCoordinator || self.presentedViewController ||
+    BOOL transitioning = self.navigationController.transitionCoordinator || self.navigationController.presentedViewController || self.presentedViewController ||
         self.activeGridMenu || self.folderCard || [self gridIsMoving] || !self.onAppsTab;
     if (sameSize && [self lgHoldHeader]) {
         safe.top = self.lastSafeInsets.top;
@@ -8772,7 +8741,7 @@ static void LGObserveImport(NSProgress *progress);
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe {
     // Probe first (once a second), then borrow the host's font before measuring the
     // line height, so the title is the same object the native page draws.
-    BOOL stable = ![self lgHoldHeader] && !self.navigationController.transitionCoordinator && !self.presentedViewController &&
+    BOOL stable = ![self lgHoldHeader] && !self.navigationController.transitionCoordinator && !self.navigationController.presentedViewController && !self.presentedViewController &&
         !self.activeGridMenu && !self.folderCard && self.onAppsTab && ![self gridIsMoving];
     CGRect hostTitle = self.layoutEditor ? CGRectNull : (stable ? [self lgNativeTitleFrame] : self.cachedNativeTitleFrame);
     if (self.cachedNativeTitleFont && ![self.titleLabel.font isEqual:self.cachedNativeTitleFont]) {
@@ -8969,6 +8938,7 @@ static void LGObserveImport(NSProgress *progress);
     BOOL returned = onApps && !self.onAppsTab;
     self.onAppsTab = onApps;
     if (returned && !self.nativeMode) {
+        self.headerHoldUntil = CACurrentMediaTime() + 0.45;
         [self lgSuppressNativeSearch:YES];
         // An icon job may have reached the main queue while this tab was away.
         [self refreshVisibleIcons];
@@ -9125,8 +9095,9 @@ static void LGObserveImport(NSProgress *progress);
     }
     NSMutableDictionary<NSString *, LGSourceApp *> *updates = [NSMutableDictionary dictionary];
     for (LGEntry *entry in self.entries) {
-        if (!entry.bundleId.length) continue;
-        LGSourceApp *source = byBundle[entry.bundleId];
+        NSString *identifier = entry.sourceBundleId;
+        if (!identifier.length) continue;
+        LGSourceApp *source = byBundle[identifier];
         if (LGSourceHasUpdateForEntry(source, entry)) {
             updates[LGCustomizationKey(entry)] = source;
         }
@@ -9491,7 +9462,7 @@ static void LGObserveImport(NSProgress *progress);
         (pending.bundleId.length && ![pending.bundleId isEqual:identifier])) return NO;
     if (!LGSessionHiddenUnlocked) {
         for (LGEntry *entry in self.scanOrder)
-            if (entry.hidden && [entry.bundleId isEqual:identifier]) return NO;
+            if (entry.hidden && [entry.sourceBundleId isEqual:identifier]) return NO;
     }
     NSString *key = self.installTarget ? nil : LGInstallIconKey(identifier, self.entries, nil);
     if (!key) return YES;
@@ -9536,6 +9507,7 @@ static void LGObserveImport(NSProgress *progress);
         NSURL *bundle = nil;
         if (lstat(payload.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode))
             bundle = LGImportBundle(@[payload], fileID);
+        BOOL inPayload = bundle != nil;
         if (!bundle && extracted) {
             NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
             NSArray *roots = LCAppsRoots(docs);
@@ -9547,8 +9519,9 @@ static void LGObserveImport(NSProgress *progress);
         NSURL *plist = [bundle URLByAppendingPathComponent:@"Info.plist"];
         if (![plist.URLByResolvingSymlinksInPath.URLByDeletingLastPathComponent.path isEqual:bundle.URLByResolvingSymlinksInPath.path]) return;
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:plist error:nil];
-        if ([info[@"isHidden"] boolValue]) return;
-        NSString *identifier = info[@"LCBundleIdentifier"] ?: info[@"CFBundleIdentifier"];
+        NSDictionary *meta = inPayload ? nil : LCAppPlist([bundle URLByAppendingPathComponent:@"LCAppInfo.plist"], NULL);
+        if ([info[@"isHidden"] boolValue] || [meta[@"isHidden"] boolValue]) return;
+        NSString *identifier = LGOriginalBundleID(meta) ?: info[@"LCBundleIdentifier"] ?: info[@"CFBundleIdentifier"];
         if (![identifier isKindOfClass:NSString.class] || !identifier.length) return;
         NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"];
         if (![name isKindOfClass:NSString.class] || !name.length) name = bundle.lastPathComponent.stringByDeletingPathExtension;
@@ -10123,6 +10096,15 @@ static void LGObserveImport(NSProgress *progress);
         cell.icon.image = [self pendingIcon];
         return;
     }
+    // UIKit may detach the grid between tabs. A missing screen/trait context is
+    // not a new icon revision. Preserve existing artwork until it can be rebound.
+    NSString *context = [self iconRenderingContext];
+    if (!context) {
+        self.lastIconContext = nil;
+        cell.requestedIconKey = nil;
+        if ([entry.groupID isEqual:LGHiddenGroup] && !LGSessionHiddenUnlocked) [cell lgShowPlaceholder];
+        return;
+    }
     if (entry.groupID) {
         cell.requestedIconKey = nil;
         cell.icon.backgroundColor = LGFolderSurface();
@@ -10130,7 +10112,6 @@ static void LGObserveImport(NSProgress *progress);
         NSMutableDictionary *previous = cell.miniViews.count ? [NSMutableDictionary new] : nil;
         if (previous) [cell keepImagesIn:previous];
         NSMutableArray *keys = [NSMutableArray new], *views = [NSMutableArray new];
-        NSString *context = [self iconRenderingContext];
         for (NSUInteger i=0; i<MIN(9,entry.members.count); i++) {
             LGEntry *child = entry.members[i];
             NSString *key = [self iconKeyForEntry:child context:context];
@@ -10153,7 +10134,7 @@ static void LGObserveImport(NSProgress *progress);
         [cell setNeedsLayout];
         return;
     }
-    NSString *key = [self iconKeyForEntry:entry];
+    NSString *key = [self iconKeyForEntry:entry context:context];
     cell.requestedIconKey = key;
     if (!key || (LGIconRequestMatches(key, cell.displayedIconKey) && cell.icon.image)) return;
     LGRenderedIconCache *cache = LGRenderedIconCache.shared;
@@ -10181,7 +10162,8 @@ static void LGObserveImport(NSProgress *progress);
 }
 - (void)syncIconAppearance {
     NSString *context = [self iconRenderingContext];
-    if (!context || [context isEqual:self.lastIconContext]) return;
+    if (!context) { self.lastIconContext = nil; return; }
+    if ([context isEqual:self.lastIconContext]) return;
     self.lastIconContext = context;
     [self.iconQueue removeAllObjects];
     [self.pendingIcons removeAllObjects];
@@ -10333,24 +10315,20 @@ static void LGObserveImport(NSProgress *progress);
     // If several containers exist without a valid default, ask instead of
     // silently opening another profile or launching with a missing UUID.
     if (!entry.container.length && [meta[@"LCContainers"] isKindOfClass:NSArray.class]) {
-        NSArray *names = LCContainerNames(@{@"LCContainers":meta[@"LCContainers"]});
-        if (names.count > 1) {
-            UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"选择数据容器"
-                message:entry.name preferredStyle:UIAlertControllerStyleAlert];
-            __weak typeof(self) weakSelf = self;
-            for (NSDictionary *row in meta[@"LCContainers"]) {
-                NSString *folder = row[@"folderName"];
-                NSString *name = [row[@"name"] isKindOfClass:NSString.class] ? row[@"name"] : nil;
-                NSString *title = name.length && ![name isEqual:folder] ? [NSString stringWithFormat:@"%@ · %@", name, folder] : folder;
-                [picker addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                    entry.container = folder;
-                    [weakSelf lgLaunchEntry:entry];
-                }]];
+        __weak typeof(self) weakSelf = self;
+        UIAlertController *picker = LCContainerPicker(meta, entry.name, ^(NSString *folder) {
+            NSDictionary *current = nil;
+            LGEntryState state = LGEntryStateFor(entry.url, &current);
+            if (state == LGEntryStateDamaged || (state == LGEntryStateHidden && !LGSessionHiddenUnlocked) ||
+                ![LCExplicitContainerNames(current) containsObject:folder]) {
+                [weakSelf refresh];
+                return;
             }
-            [picker addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-            [self presentAlert:picker retries:0];
-            return;
-        }
+            entry.hidden = state == LGEntryStateHidden;
+            entry.container = folder;
+            [weakSelf lgLaunchEntry:entry];
+        });
+        if (picker) { [self presentAlert:picker retries:0]; return; }
     }
     [self lgLaunchEntry:entry];
 }
@@ -10605,11 +10583,57 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     });
 }
 
+// LC 3.8.18 puts the settings action in a menu section titled relativeBundlePath.
+// Query only on selection. The saved order is a hint, never the app identity.
+- (UIAction *)lgNativeGridSettingsForEntry:(LGEntry *)entry {
+    UICollectionView *grid = self.suppressedGrid;
+    id<UICollectionViewDelegate> delegate = grid.delegate;
+    NSInteger section = entry.hidden ? 1 : 0;
+    if (!entry.folder.length || section >= grid.numberOfSections ||
+        ![delegate respondsToSelector:@selector(collectionView:contextMenuConfigurationForItemAtIndexPath:point:)]) return nil;
+    NSBundle *host = LGGet(NSUserDefaults.class, @"lcMainBundle") ?: NSBundle.mainBundle;
+    NSString *title = [host localizedStringForKey:@"lc.tabView.settings" value:nil table:nil];
+    NSArray *order = [LGSortStore() arrayForKey:@"LCAppGridOrder"];
+    NSUInteger count = [grid numberOfItemsInSection:section];
+    NSUInteger first = !entry.hidden && order && entry.nativeSortID ? [order indexOfObject:entry.nativeSortID] : NSNotFound;
+    if (first >= count) first = 0;
+    @try {
+        for (NSUInteger i = 0; i < count; i++) {
+            @autoreleasepool {
+                NSIndexPath *path = [NSIndexPath indexPathForItem:(first + i) % count inSection:section];
+                // LCAppGrid implements the single-item delegate, including on iOS 16+.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                UIContextMenuConfiguration *config = [delegate collectionView:grid contextMenuConfigurationForItemAtIndexPath:path point:CGPointZero];
+#pragma clang diagnostic pop
+                if (!config) continue;
+                // UIKit does not expose a public getter for the host's provider.
+                id provider = [config valueForKey:@"actionProvider"];
+                if (![provider isKindOfClass:NSClassFromString(@"NSBlock")]) return nil;
+                UIMenu *menu = ((UIContextMenuActionProvider)provider)(@[]);
+                for (UIMenu *group in menu.children) {
+                    if (![group isKindOfClass:UIMenu.class] || !(group.options & UIMenuOptionsDisplayInline) ||
+                        ![group.title isEqual:entry.folder]) continue;
+                    for (UIAction *action in group.children) {
+                        if ([action isKindOfClass:UIAction.class] && [action.title isEqual:title] &&
+                            !(action.attributes & (UIMenuElementAttributesDisabled | UIMenuElementAttributesDestructive | UIMenuElementAttributesHidden)))
+                            return action;
+                    }
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {
+        LGLog(@"Native grid settings menu unavailable");
+    }
+    return nil;
+}
+
 - (void)lgOpenAppSettingsForEntry:(LGEntry *)entry {
-    if (!entry) return;
-    if (self.nativeSettingsScanInProgress) return;
+    if (!entry || self.nativeSettingsScanInProgress || (entry.hidden && !LGSessionHiddenUnlocked)) return;
     if (self.hasNativeGrid) {
-        [self lgPresentLCPlusAppSettingsForEntry:entry];
+        UIAction *settings = [self lgNativeGridSettingsForEntry:entry];
+        if (settings) [[UIControl new] sendAction:settings];
+        else [self showError:@"LC 暂未提供此应用的原生设置。请确认应用已停止运行、签名已完成，并在 LC 中解锁后重试。"];
         return;
     }
     LGLog(@"Opening app settings");
@@ -10671,6 +10695,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     if ([self lgHandleRunningGuest:entry]) return;
     // Debounce this app only. Never delay an unrelated multitask window.
     self.lastLaunchTime = CACurrentMediaTime();
+    self.headerHoldUntil = self.lastLaunchTime + 0.4;
     if ([self.sortPreferences[@"mode"] isEqual:@"last_launched"]) {
         // LC writes its launch timestamp asynchronously. Only re-read the launched app.
         __weak typeof(self) weakGrid = self;
@@ -11159,25 +11184,23 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
         if ([self.loadedSpaces containsObject:collection.accessibilityIdentifier]) [collection reloadData];
     }
 }
-- (void)selectSpaceAtIndex:(NSUInteger)index animated:(BOOL)animated {
-    if (index >= self.spaces.count || self.search.text.length || self.openFolderID) return;
-    animated = animated && !UIAccessibilityIsReduceMotionEnabled();
-    self.currentSpaceID = self.spaces[index][@"id"];
-    LGSessionSpaceID = self.currentSpaceID;
-    self.collection = self.spaceCollections[self.currentSpaceID];
-    self.spaceControl.currentPage = index;
+- (void)selectSpaceAtIndex:(NSUInteger)index {
+    if (self.search.text.length || index >= self.displaySpaceIDs.count) return;
+    NSString *page = self.displaySpaceIDs[index];
+    if (self.openFolderID) {
+        self.folderDots.currentPage = index;
+    } else {
+        self.currentSpaceID = LGSessionSpaceID = page;
+        self.spaceControl.currentPage = index;
+    }
+    self.collection = self.spaceCollections[page];
     CGPoint target = CGPointMake(index * self.spacesPager.bounds.size.width, 0);
-    self.spaceTransitioning = animated && !CGPointEqualToPoint(target, self.spacesPager.contentOffset);
+    self.spaceTransitioning = !UIAccessibilityIsReduceMotionEnabled() && !CGPointEqualToPoint(target, self.spacesPager.contentOffset);
     self.spaceAnimationUntil = CACurrentMediaTime() + 1;
-    [self.spacesPager setContentOffset:target animated:animated];
+    [self.spacesPager setContentOffset:target animated:self.spaceTransitioning];
 }
 - (void)spaceControlChanged:(UIPageControl *)control {
-    if (control == self.folderDots) {
-        CGPoint target = CGPointMake(control.currentPage * self.spacesPager.bounds.size.width, 0);
-        [self.spacesPager setContentOffset:target animated:!UIAccessibilityIsReduceMotionEnabled()];
-        return;
-    }
-    [self selectSpaceAtIndex:control.currentPage animated:YES];
+    [self selectSpaceAtIndex:control.currentPage];
 }
 - (void)moveDraggedAppToVisibleIndex:(NSUInteger)index {
     NSString *key = LGCustomizationKey(self.pressEntry);
@@ -11222,11 +11245,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
         if (page < 0 || page >= (NSInteger)self.displaySpaceIDs.count) return;
         [self rebuildSpaces:members];
         if (!self.draggingCell) return;
-        self.folderDots.currentPage = page;
-        self.collection = self.spaceCollections[self.displaySpaceIDs[page]];
-        self.spaceTransitioning = !UIAccessibilityIsReduceMotionEnabled();
-        self.spaceAnimationUntil = CACurrentMediaTime() + 1;
-        [self spaceControlChanged:self.folderDots];
+        [self selectSpaceAtIndex:page];
         return;
     }
     NSString *key = LGCustomizationKey(self.pressEntry);
@@ -11237,7 +11256,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     // Re-align the source after inserting on the left, then animate to the target.
     [self rebuildSpaces:nil];
     if (!self.draggingCell) return;
-    [self selectSpaceAtIndex:destination animated:YES];
+    [self selectSpaceAtIndex:destination];
 }
 - (NSUInteger)dragTargetIndexAtPoint:(CGPoint)point {
     NSArray *items = [self entriesForCollection:self.collection];
@@ -11309,10 +11328,9 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     self.dragPreview = preview;
     [self.panel addSubview:preview];
     [preview layoutIfNeeded];
-    preview.alpha = 0.94;
     if (!UIAccessibilityIsReduceMotionEnabled()) [UIView animateWithDuration:0.24 delay:0
-        usingSpringWithDamping:0.82 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
-        preview.transform = CGAffineTransformMakeScale(1.065, 1.065);
+        usingSpringWithDamping:0.95 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        preview.transform = CGAffineTransformMakeScale(1.05, 1.05);
     } completion:nil];
     self.spacesPager.scrollEnabled = NO;
     self.spaceControl.enabled = NO;
@@ -11376,16 +11394,14 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     }
     // The target stays visible in the model. UIKit reuse or cancellation
     // therefore cannot strand an invisible cell after the preview is removed.
-    if (target) {
-        CAKeyframeAnimation *handoff = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-        handoff.values = @[@0, @0, @1];
-        handoff.keyTimes = @[@0, @0.62, @1];
-        handoff.duration = 0.25;
-        [target.contentView.layer addAnimation:handoff forKey:@"lg.drop"];
-        [UIView animateWithDuration:0.09 delay:0.17 options:UIViewAnimationOptionAllowUserInteraction
-                         animations:^{ preview.alpha = 0; } completion:nil];
+    NSTimeInterval duration = 0.23;
+    if (target && UIView.areAnimationsEnabled) {
+        CABasicAnimation *hold = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        hold.fromValue = hold.toValue = @0;
+        hold.duration = duration;
+        [target.contentView.layer addAnimation:hold forKey:@"lg.drop"];
     }
-    [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0
+    [UIView animateWithDuration:duration delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         preview.transform = CGAffineTransformIdentity;
@@ -11405,9 +11421,11 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     }
     if ([layer animationForKey:@"lg.arrange"]) return;
     CAKeyframeAnimation *wiggle = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
-    wiggle.values = @[@0, @(-0.025), @0, @0.025, @0];
-    wiggle.duration = 0.26;
-    wiggle.timeOffset = arc4random_uniform(260) / 1000.0;
+    wiggle.values = @[@(-0.022), @0.022, @(-0.022)];
+    wiggle.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
+                               [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
+    wiggle.duration = 0.24 + arc4random_uniform(40) / 1000.0;
+    wiggle.timeOffset = arc4random_uniform(240) / 1000.0;
     wiggle.repeatCount = HUGE_VALF;
     [layer addAnimation:wiggle forKey:@"lg.arrange"];
 }
@@ -11673,7 +11691,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     UIView *card = self.folderCard;
     if (!card) return;
     CGAffineTransform small = UIAccessibilityIsReduceMotionEnabled() ? CGAffineTransformIdentity :
-        LGFolderCollapse(card.frame, self.folderIconRect);
+        LGCollapseToIcon(card.frame, self.folderIconRect);
     BOOL fade = CGAffineTransformIsIdentity(small);
     NSTimeInterval duration = fade ? 0.15 : (opening ? 0.28 : 0.22);
     self.folderAnimationUntil = CACurrentMediaTime() + duration;
@@ -11703,24 +11721,20 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
                 (center.x - CGRectGetMidX(self.folderIconRect)) * 0.10,
                 (center.y - CGRectGetMidY(self.folderIconRect)) * 0.10) : CGAffineTransformIdentity;
     } completion:nil];
-    options |= opening ? UIViewAnimationOptionCurveEaseOut : UIViewAnimationOptionCurveEaseInOut;
+    options |= opening && !fade ? UIViewAnimationOptionCurveEaseOut : UIViewAnimationOptionCurveEaseInOut;
     void (^motion)(void) = ^{
+        if (fade) card.alpha = opening ? 1 : 0;
         self.switchButton.alpha = self.updateButton.alpha = opening ? 0 : 1;
         card.transform = opening ? CGAffineTransformIdentity : small;
         if (!opening && !fade) card.layer.cornerRadius = card.bounds.size.width * 0.2237;
     };
-    if (opening) {
-        [UIView animateWithDuration:duration delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
-                            options:options animations:motion completion:nil];
-    } else [UIView animateWithDuration:duration delay:0 options:options animations:motion completion:^(BOOL finished) {
-        if (self.folderCard != card) return;
+    [UIView animateWithDuration:duration delay:0 options:options animations:motion completion:^(BOOL finished) {
+        if (opening || self.folderCard != card) return;
         self.openFolderID = nil;
         self.search.text = @"";
         [self layoutFolderTransition];
     }];
     // No delayed animations: a quick reversal must cancel all opening tracks.
-    if (fade) [UIView animateWithDuration:duration delay:0 options:options
-                     animations:^{ card.alpha = opening ? 1 : 0; } completion:nil];
     [UIView animateWithDuration:duration * 0.75 delay:0 options:options
                      animations:^{
         title.transform = opening ? CGAffineTransformIdentity : titleStart;
@@ -11729,7 +11743,11 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
 }
 
 - (BOOL)accessibilityPerformEscape {
-    if (!self.folderCard) return [super accessibilityPerformEscape];
+    if (!self.folderCard && !self.arranging && !self.layoutEditor) {
+        if (!self.searchRevealed) return [super accessibilityPerformEscape];
+        [self setSearchRevealed:NO animated:YES];
+        return YES;
+    }
     [self endLayoutMode];
     return YES;
 }
@@ -11762,7 +11780,7 @@ static NSString *LGEntrySelectedContainerName(LGEntry *entry) {
     if (!self.arranging || (!self.openFolderID && self.followSort) || self.search.text.length) return;
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan: {
-            if (self.spacesPager.decelerating || self.spacesPager.dragging || self.spaceTransitioning || self.presentedViewController) return;
+            if ([self gridIsMoving] || self.presentedViewController) return;
             NSIndexPath *path = [self.collection indexPathForItemAtPoint:[gesture locationInView:self.collection]];
             NSArray *items = [self entriesForCollection:self.collection];
             if (!path || path.item >= (NSInteger)items.count) return;
@@ -12090,7 +12108,9 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
         return [UIMenu menuWithTitle:self.installDownloader ? @"正在下载…" : @"正在安装…" children:actions];
     }
     if (!entry.hidden) [actions addObject:[self folderMenuForApp:entry]];
-    [actions addObject:LGMenuAction(self.hasNativeGrid ? @"LCPlus 应用设置" : @"应用设置", @"gearshape", ^{ [weakSelf lgOpenAppSettingsForEntry:entry]; })];
+    [actions addObject:LGMenuAction(@"应用设置", @"gearshape", ^{
+        [weakSelf runAfterGridMenu:^{ [weakSelf lgOpenAppSettingsForEntry:entry]; }];
+    })];
     LGSourceApp *update = self.updatesByEntryKey[LGCustomizationKey(entry)];
     if (update && !self.installRing) {
         NSString *title = [NSString stringWithFormat:@"更新到 %@", update.latestVersion.version];
@@ -12654,6 +12674,136 @@ static UIMenu *LGMenuForGridSort(UIMenu *menu, LGGridController *grid) {
 
 static const void *LGOverlayKey = &LGOverlayKey;
 static NSHashTable<LGGridController *> *LGOverlays;
+
+static char LCClosingSnapshot;
+static void (*LCOriginalCloseWindow)(UIViewController *, SEL);
+static Class LCDecoratedWindowClass;
+static void (*LCOriginalTransition)(Class, SEL, UIView *, NSTimeInterval, UIViewAnimationOptions,
+                                    void (^)(void), void (^)(BOOL));
+
+static CGRect LGVisibleGuestIconFrame(NSString *uuid, UIView *host) {
+    if (!uuid.length) return CGRectNull;
+    for (LGGridController *grid in LGOverlays.allObjects) {
+        UICollectionView *page = grid.collection;
+        if (!page.window || page.window != host.window || page.hidden || grid.arranging || !grid.onAppsTab || grid.nativeMode || grid.layoutEditor ||
+            grid.panel.hidden || grid.presentedViewController || grid.activeGridMenu || [grid gridIsMoving]) continue;
+        NSArray *items = [grid entriesForCollection:page];
+        for (LGCell *cell in page.visibleCells) {
+            NSIndexPath *path = [page indexPathForCell:cell];
+            if (!path || (NSUInteger)path.item >= items.count) continue;
+            LGEntry *entry = items[path.item];
+            BOOL match = [uuid isEqual:entry.container];
+            if (!match && entry.groupID && (LGSessionHiddenUnlocked || ![entry.groupID isEqual:LGHiddenGroup])) {
+                for (LGEntry *member in entry.members) {
+                    if ((!member.hidden || LGSessionHiddenUnlocked) && [uuid isEqual:member.container]) {
+                        match = YES;
+                        break;
+                    }
+                }
+            }
+            if (!match || (entry.hidden && !LGSessionHiddenUnlocked) ||
+                ![cell.representedEntryKey isEqual:LGCustomizationKey(entry)] || cell.icon.hidden ||
+                !CGRectContainsRect(page.bounds, [cell.icon convertRect:cell.icon.bounds toView:page])) continue;
+            return [cell.icon convertRect:cell.icon.bounds toView:host];
+        }
+    }
+    return CGRectNull;
+}
+
+static BOOL LCCanAnimateWindow(UIView *view) {
+    return view.window && !view.window.hidden && !view.superview.hidden &&
+        view.window.windowScene.activationState == UISceneActivationStateForegroundActive &&
+        LCFrontWindowVisible(view);
+}
+
+static void LCCloseWindow(UIViewController *vc, SEL cmd) {
+    // LC destroys the remote scene before notifying its exit delegate.
+    if (NSThread.isMainThread && !objc_getAssociatedObject(vc, &LCClosingSnapshot)) {
+        UIView *view = vc.viewIfLoaded;
+        UIView *shot = LCCanAnimateWindow(view) ? [view snapshotViewAfterScreenUpdates:NO] : nil;
+        if (shot) {
+            objc_setAssociatedObject(vc, &LCClosingSnapshot, shot, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            __weak UIViewController *owner = vc;
+            __weak UIView *pending = shot;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                UIViewController *window = owner;
+                if (window && pending && objc_getAssociatedObject(window, &LCClosingSnapshot) == pending)
+                    objc_setAssociatedObject(window, &LCClosingSnapshot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            });
+        }
+    }
+    LCOriginalCloseWindow(vc, cmd);
+}
+
+// LC explicitly requests a curl even when implicit animations are disabled.
+// Intercept only that transition on a decorated guest's root view.
+static void LCWindowTransition(Class cls, SEL cmd, UIView *view, NSTimeInterval seconds,
+                               UIViewAnimationOptions flags, void (^changes)(void), void (^done)(BOOL)) {
+    const UIViewAnimationOptions transitionMask = 0xfUL << 20;
+    UIViewController *vc = nil;
+    if (cls == UIView.class && (flags & transitionMask) == UIViewAnimationOptionTransitionCurlUp &&
+        NSThread.isMainThread && changes && done && [view.nextResponder isKindOfClass:LCDecoratedWindowClass])
+        vc = (UIViewController *)view.nextResponder;
+    if (!vc || vc.viewIfLoaded != view)
+        return LCOriginalTransition(cls, cmd, view, seconds, flags, changes, done);
+
+    UIView *shot = objc_getAssociatedObject(vc, &LCClosingSnapshot);
+    objc_setAssociatedObject(vc, &LCClosingSnapshot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // VirtualWindowsHostView treats its children as guest controllers.
+    UIView *windows = view.superview, *host = windows.superview;
+    if (host && LCCanAnimateWindow(view)) {
+        if (!shot) shot = [view snapshotViewAfterScreenUpdates:NO];
+        shot.frame = [view convertRect:view.bounds toView:host];
+        shot.userInteractionEnabled = NO;
+        shot.accessibilityElementsHidden = YES;
+        shot.clipsToBounds = YES;
+        shot.layer.cornerCurve = kCACornerCurveContinuous;
+        shot.layer.cornerRadius = view.layer.cornerRadius;
+        if (shot) [host insertSubview:shot aboveSubview:windows];
+    }
+    LGLog(@"Guest exit: replaced window curl");
+    // Run LC's hide and removal blocks once. The original exit delegate
+    // still manages the dock and relaunch policy.
+    [UIView performWithoutAnimation:changes];
+    if (!shot.superview || !view.hidden) {
+        [shot removeFromSuperview];
+        done(YES);
+        return;
+    }
+    BOOL reduce = UIAccessibilityIsReduceMotionEnabled();
+    CGAffineTransform end = reduce ? CGAffineTransformIdentity :
+        LGCollapseToIcon(shot.frame, LGVisibleGuestIconFrame(LCWindowUUID(vc), host));
+    BOOL targeted = !CGAffineTransformIsIdentity(end);
+    if (!reduce && !targeted) end = CGAffineTransformMakeScale(0.84, 0.84);
+    NSTimeInterval duration = reduce ? 0.14 : targeted ? 0.30 : 0.21;
+    UIViewAnimationOptions options = UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction;
+    [UIView animateWithDuration:duration delay:0 options:options animations:^{
+        shot.transform = end;
+        if (!reduce) shot.layer.cornerRadius = MIN(0.22 * CGRectGetWidth(shot.bounds), 80);
+    } completion:^(BOOL finished) {
+        [shot removeFromSuperview];
+        done(finished);
+    }];
+    NSTimeInterval delay = targeted ? 0.12 : 0;
+    [UIView animateWithDuration:duration - delay delay:delay options:options animations:^{
+        shot.alpha = 0;
+    } completion:nil];
+}
+
+static void LCInstallWindowCloseHooks(Class cls) {
+    if (LCOriginalTransition || !LCIsLiveContainerHostProcess()) return;
+    Method transition = class_getClassMethod(UIView.class, @selector(transitionWithView:duration:options:animations:completion:));
+    if (!transition || !class_getInstanceMethod(cls, NSSelectorFromString(@"appSceneVCAppDidExit:"))) return;
+    LCDecoratedWindowClass = cls;
+    LCOriginalTransition = (void *)method_getImplementation(transition);
+    method_setImplementation(transition, (IMP)LCWindowTransition);
+
+    // A pre-termination snapshot is optional. Other exit paths still skip the curl.
+    Method close = class_getInstanceMethod(cls, NSSelectorFromString(@"closeWindow"));
+    if (!close || close == class_getInstanceMethod(class_getSuperclass(cls), method_getName(close)) ||
+        method_getNumberOfArguments(close) != 2 || method_getTypeEncoding(close)[0] != 'v') return;
+    LCOriginalCloseWindow = (void *)method_setImplementation(close, (IMP)LCCloseWindow);
+}
 
 static void LGObserveImport(NSProgress *progress) {
     if (LGImportTimer && LGImportProgress == progress) return;

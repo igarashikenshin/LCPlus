@@ -11,7 +11,7 @@ NSURL *LCGuestLaunchURL(NSString *scheme,
     components.host = @"livecontainer-launch";
     NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithObject:
         [NSURLQueryItem queryItemWithName:@"bundle-name" value:folderName]];
-    if (containerFolderName != nil) {
+    if (containerFolderName.length) {
         [items addObject:[NSURLQueryItem queryItemWithName:@"container-folder-name" value:containerFolderName]];
     }
     if (includeLegacyFolderAlias) {
