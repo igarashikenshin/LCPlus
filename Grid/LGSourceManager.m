@@ -20,6 +20,10 @@ NSUserDefaults *LGAppGroupDefaults(void) {
 
 @implementation LGSourceManager {
     NSDictionary<NSString *, NSArray<LGSourceApp *> *> *_lastBatches;
+    NSArray<NSString *> *_requestedURLs;
+    NSTimeInterval _lastSuccess;
+    __weak id _nativeController;
+    NSArray *_nativeSnapshot, *_lastWritten;
 }
 
 + (instancetype)shared {
@@ -207,7 +211,6 @@ static void LGReadVersionDetails(LGSourceVersion *release, NSDictionary *row, BO
     release.releaseNotes = notes;
     release.releaseDate = LGSourceText(row[legacy ? @"versionDate" : @"date"]);
     if (!release.releaseDate.length) release.releaseDate = LGSourceText(row[@"date"]);
-    release.minimumOS = LGSourceText(row[@"minOSVersion"]);
     id size = row[@"size"];
     if ([size isKindOfClass:NSString.class] || [size isKindOfClass:NSNumber.class])
         release.downloadSize = MAX(0, [size longLongValue]);
@@ -229,19 +232,32 @@ static NSDate *LGPublishedDate(NSString *text) {
 LGSourceVersion *LGBestVersionForApp(NSDictionary *app, NSURL *baseURL) {
     NSArray *versions = [app[@"versions"] isKindOfClass:NSArray.class] ? app[@"versions"] : @[];
     LGSourceVersion *best = nil;
+    BOOL incompatible = NO;
     for (NSUInteger i = 0; i <= versions.count; i++) {
         BOOL legacy = i == versions.count;
-        if (legacy && best) break;
+        if (legacy && (best || incompatible)) break;
         NSDictionary *row = legacy ? app : versions[i];
         if (![row isKindOfClass:NSDictionary.class]) continue;
         NSString *version = LGSourceText(row[@"version"]);
         NSURL *download = LGResolveURL(row[@"downloadURL"], baseURL);
         if (!version.length || !download) continue;
+        NSString *minimum = LGSourceText(row[@"minOSVersion"]);
+        if (!minimum.length) minimum = LGSourceText(app[@"minOSVersion"]);
+        if (minimum.length) {
+            NSArray *parts = [minimum componentsSeparatedByString:@"."];
+            NSOperatingSystemVersion required = { [parts.firstObject integerValue],
+                parts.count > 1 ? [parts[1] integerValue] : 0, parts.count > 2 ? [parts[2] integerValue] : 0 };
+            if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:required]) {
+                incompatible = YES;
+                continue;
+            }
+        }
         LGSourceVersion *candidate = [LGSourceVersion new];
         candidate.version = version;
         candidate.buildVersion = LGBuildNumber(row);
         candidate.downloadURL = download;
         if (!LGNewer(candidate, best)) continue;
+        candidate.minimumOS = minimum;
         LGReadVersionDetails(candidate, row, legacy);
         best = candidate;
     }
@@ -304,21 +320,76 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
     return apps;
 }
 
-- (void)refresh {
-    if (self.loading) return;
-    NSArray<NSString *> *rawSources = LGSourceURLs(NSUserDefaults.standardUserDefaults);
-    self.hasConfiguredSources = rawSources.count > 0;
-    if (rawSources.count == 0) {
-        _lastBatches = nil;
-        self.loading = NO;
-        self.apps = @[];
-        self.appsByBundle = @{};
-        self.errors = @[@"请在「探索 → 软件源」添加 AltStore 或 SideStore 源"];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LGSourceManagerDidUpdateNotification object:self];
-        return;
-    }
+// LC's source view loads once and later persists its entire cached array.
+// Apply its edits to the current list without resurrecting locally removed URLs.
+- (void)nativeSourcesAppeared:(id)controller {
+    if (_nativeController == controller) return;
+    _nativeController = controller;
+    _nativeSnapshot = LGSourceURLs(NSUserDefaults.standardUserDefaults);
+    _lastWritten = nil;
+}
 
-    self.loading = YES;
+- (NSArray<NSString *> *)sourceURLs {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSArray *stored = LGSourceURLs(defaults);
+    if (!_nativeController || [_lastWritten isEqual:stored]) return stored;
+    NSArray *base = _nativeSnapshot;
+    _nativeSnapshot = stored;
+    if (!_lastWritten || [base isEqual:_lastWritten]) { _lastWritten = nil; return stored; }
+    NSMutableOrderedSet *merged = [NSMutableOrderedSet orderedSetWithArray:_lastWritten];
+    for (NSString *url in base) if (![stored containsObject:url]) [merged removeObject:url];
+    for (NSString *url in stored) if (![base containsObject:url]) [merged addObject:url];
+    _lastWritten = merged.array;
+    if (![stored isEqual:_lastWritten]) [defaults setObject:_lastWritten forKey:LGAltStoreSourceURLsKey];
+    return _lastWritten;
+}
+
+- (void)saveSourceURLs:(NSArray<NSString *> *)urls {
+    if (_nativeController) _lastWritten = urls.copy;
+    [NSUserDefaults.standardUserDefaults setObject:urls forKey:LGAltStoreSourceURLsKey];
+    [self refresh];
+}
+
+- (BOOL)isCurrentSourceList {
+    return [_requestedURLs isEqual:self.sourceURLs];
+}
+
+- (void)refreshIfNeeded {
+    if (self.isCurrentSourceList && (self.loading || (_lastSuccess && NSProcessInfo.processInfo.systemUptime - _lastSuccess < 60))) return;
+    [self refresh];
+}
+
+static NSDictionary *LGIndexBatches(NSArray *urls, NSDictionary *batches, NSArray **sorted) {
+    NSMutableArray *collected = [NSMutableArray new];
+    for (NSString *source in urls)
+        if (batches[source]) [collected addObjectsFromArray:batches[source]];
+    NSDictionary *index = LGMergeSources(collected);
+    *sorted = [index.allValues sortedArrayUsingComparator:^NSComparisonResult(LGSourceApp *a, LGSourceApp *b) {
+        NSComparisonResult order = [a.name localizedCaseInsensitiveCompare:b.name];
+        return order == NSOrderedSame ? [a.bundleId compare:b.bundleId] : order;
+    }];
+    return index;
+}
+
+- (void)refresh {
+    NSArray<NSString *> *rawSources = self.sourceURLs;
+    BOOL changed = ![rawSources isEqual:_requestedURLs];
+    if (self.loading && !changed) return;
+    _requestedURLs = rawSources;
+    _lastSuccess = 0;
+    self.hasConfiguredSources = self.loading = rawSources.count > 0;
+    if (changed) {
+        // Immediately revoke removed sources, including during another refresh.
+        NSMutableDictionary *retained = [NSMutableDictionary new];
+        for (NSString *url in rawSources) if (_lastBatches[url]) retained[url] = _lastBatches[url];
+        _lastBatches = retained;
+        NSArray *rows;
+        self.appsByBundle = LGIndexBatches(rawSources, retained, &rows);
+        self.apps = rows;
+        self.errors = rawSources.count ? @[] : @[@"请在「探索 → 软件源」添加 AltStore 或 SideStore 源"];
+        [NSNotificationCenter.defaultCenter postNotificationName:LGSourceManagerDidUpdateNotification object:self];
+    }
+    if (!rawSources.count) return;
     NSDictionary *previous = _lastBatches;
     NSMutableDictionary<NSString *, NSArray<LGSourceApp *> *> *batches = [NSMutableDictionary new];
     NSMutableArray<NSString *> *errors = [NSMutableArray array];
@@ -376,22 +447,17 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
     }
 
     dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        // Deterministic ties follow source preference, independent of network timing.
-        NSMutableArray *collected = [NSMutableArray new];
-        for (NSString *source in rawSources)
-            if (batches[source]) [collected addObjectsFromArray:batches[source]];
-        NSDictionary *index = LGMergeSources(collected);
-        NSArray *apps = [index.allValues sortedArrayUsingComparator:^NSComparisonResult(LGSourceApp *a, LGSourceApp *b) {
-            NSComparisonResult order = [a.name localizedCaseInsensitiveCompare:b.name];
-            return order == NSOrderedSame ? [a.bundleId compare:b.bundleId] : order;
-        }];
+        NSArray *apps;
+        NSDictionary *index = LGIndexBatches(rawSources, batches, &apps);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![rawSources isEqual:LGSourceURLs(NSUserDefaults.standardUserDefaults)]) {
+            if (self->_requestedURLs != rawSources) return;
+            if (!self.isCurrentSourceList) {
                 self.loading = NO;
                 [self refresh];
                 return;
             }
             self->_lastBatches = batches;
+            if (!errors.count) self->_lastSuccess = NSProcessInfo.processInfo.systemUptime;
             self.appsByBundle = index;
             self.apps = apps;
             self.errors = errors;

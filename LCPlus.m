@@ -34,6 +34,7 @@ static NSArray<NSString *> *LGGridPreferenceKeys(void);
 static NSSet *LGReferencedIcons(NSDictionary *customizations);
 static NSString *LGValidatedSort(NSString *mode);
 static NSString *const LGCustomizations;
+static NSString *LGPendingReleaseTag;
 static NSString *const LGUseGHProxy, *const LGDisableReminder, *const LGSkipRelease, *const LGLastCheck;
 
 @interface UIDocumentPickerViewController (LCModernCompatibility)
@@ -429,7 +430,11 @@ static BOOL LCWriteConfig(BOOL notify, BOOL reset, void (^edit)(NSMutableDiction
             }
             if (reset) {
                 NSString *legacy = LCSharedConfigLegacyPath();
-                if (legacy.length && unlink(legacy.fileSystemRepresentation) && errno != ENOENT) return NO;
+                if (legacy.length && unlink(legacy.fileSystemRepresentation) && errno != ENOENT) {
+                    // The new configuration is committed and takes precedence over the legacy file.
+                    if (!notify) return NO;
+                    NSLog(@"[LCPlus] Legacy config cleanup failed: %d", errno);
+                }
             }
         } @finally {
             close(lockFD);
@@ -2901,6 +2906,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
         toggle.on = ![defaults boolForKey:LGDisableReminder];
         [toggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
             BOOL enabled = [(UISwitch *)action.sender isOn];
+            LGPendingReleaseTag = nil;
             [defaults setBool:!enabled forKey:LGDisableReminder];
             if (enabled) {
                 [defaults removeObjectForKey:LGSkipRelease];
@@ -3003,6 +3009,41 @@ static BOOL LGBackupFilesValid(NSDictionary *files, NSSet *icons, NSURL *support
     return !background || ([background isKindOfClass:NSData.class] && [background length]);
 }
 
+// Swap only the two owned paths. The same operation reverses each completed step.
+static BOOL LGSwapRestoreItem(NSURL *current, NSURL *staged) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL old = [fm fileExistsAtPath:current.path], replacement = [fm fileExistsAtPath:staged.path];
+    if (old && replacement)
+        return renamex_np(current.fileSystemRepresentation, staged.fileSystemRepresentation, RENAME_SWAP) == 0;
+    if (!old && !replacement) return YES;
+    return [fm moveItemAtURL:old ? current : staged toURL:old ? staged : current error:nil];
+}
+
+static NSString *LGRestoreFiles(NSURL *root, NSSet *icons, NSDictionary *files, NSDictionary *shared) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *stage = [root URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    NSURL *dir = [stage URLByAppendingPathComponent:@"Icons" isDirectory:YES];
+    NSURL *background = [stage URLByAppendingPathComponent:@"background.jpg"];
+    NSURL *oldIcons = [root URLByAppendingPathComponent:@"Icons" isDirectory:YES];
+    NSURL *oldBackground = [root URLByAppendingPathComponent:@"background.jpg"];
+    NSError *error = nil;
+    if (![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&error]) return error.localizedDescription;
+    for (NSString *name in icons)
+        if (![files[name] writeToURL:[dir URLByAppendingPathComponent:name] options:0 error:&error]) break;
+    if (!error && files[@"__background.jpg"])
+        [files[@"__background.jpg"] writeToURL:background options:0 error:&error];
+    BOOL swappedIcons = !error && LGSwapRestoreItem(oldIcons, dir);
+    BOOL swappedBackground = swappedIcons && LGSwapRestoreItem(oldBackground, background);
+    BOOL committed = swappedBackground && (!shared || LCReplaceSharedSettings(shared));
+    if (!committed) {
+        BOOL restored = !swappedBackground || LGSwapRestoreItem(oldBackground, background);
+        if (swappedIcons && !LGSwapRestoreItem(oldIcons, dir)) restored = NO;
+        if (!restored) return [@"回滚失败，已保留恢复文件：" stringByAppendingString:stage.path];
+    }
+    [fm removeItemAtURL:stage error:nil];
+    return committed ? nil : (error.localizedDescription ?: @"无法写入图片或共享设置，已保留原设置。");
+}
+
 - (NSDictionary *)backupPayload {
     NSMutableDictionary *defaults = [NSMutableDictionary new];
     for (NSString *key in LGGridPreferenceKeys()) {
@@ -3074,7 +3115,6 @@ static BOOL LGBackupFilesValid(NSDictionary *files, NSSet *icons, NSURL *support
     NSDictionary *savedDefaults = payload[@"defaults"];
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     NSURL *pluginRoot = [support URLByAppendingPathComponent:@"LCGridLayout" isDirectory:YES];
-    NSURL *icons = [pluginRoot URLByAppendingPathComponent:@"Icons" isDirectory:YES];
     NSDictionary *savedFiles = payload[@"icons"] ?: @{};
     id custom = savedDefaults[LGCustomizations];
     NSSet *referenced = LGReferencedIcons(custom);
@@ -3082,24 +3122,9 @@ static BOOL LGBackupFilesValid(NSDictionary *files, NSSet *icons, NSURL *support
         [self showAlertTitle:@"恢复失败" message:@"备份中的自定义设置或图片不完整，已保留当前设置。"];
         return;
     }
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *background = [pluginRoot URLByAppendingPathComponent:@"background.jpg"];
-    NSData *image = savedFiles[@"__background.jpg"];
-    NSError *error = nil;
-    if (referenced.count || image)
-        [fm createDirectoryAtURL:referenced.count ? icons : pluginRoot withIntermediateDirectories:YES attributes:nil error:&error];
-    for (NSString *name in referenced) {
-        if (error) break;
-        [savedFiles[name] writeToURL:[icons URLByAppendingPathComponent:name] options:NSDataWritingAtomic error:&error];
-    }
-    if (!error && image) [image writeToURL:background options:NSDataWritingAtomic error:&error];
-    if (!error && !image && [fm fileExistsAtPath:background.path]) [fm removeItemAtURL:background error:&error];
-    if (error) {
-        [self showAlertTitle:@"恢复失败" message:error.localizedDescription];
-        return;
-    }
-    if (shared && !LCReplaceSharedSettings(shared)) {
-        [self showAlertTitle:@"恢复未完成" message:@"无法写入共享设置，图片可能已更新。请稍后重试。"];
+    NSString *failure = LGRestoreFiles(pluginRoot, referenced, savedFiles, shared);
+    if (failure) {
+        [self showAlertTitle:@"恢复失败" message:failure];
         return;
     }
     for (NSString *key in LGGridPreferenceKeys()) {
@@ -4850,7 +4875,6 @@ static void LCActivateGuestWindow(UIViewController *vc) {
             NSString *resolvedFolder = app.folderName ?: @"";
             NSString *appPath = appsDir.length ? [appsDir stringByAppendingPathComponent:resolvedFolder] : @"";
             if (appPath.length && ![fm fileExistsAtPath:appPath] && [fm fileExistsAtPath:[appPath stringByAppendingString:@".app"]]) {
-                appPath = [appPath stringByAppendingString:@".app"];
                 resolvedFolder = [resolvedFolder stringByAppendingString:@".app"];
             }
             // The sidebar already resolved the active container, including shared apps.
@@ -4946,6 +4970,10 @@ static void LCActivateGuestWindow(UIViewController *vc) {
             NSURL *bundle = app.bundleURL ?: (appPath.length ? [NSURL fileURLWithPath:appPath] : nil);
             NSURL *url = [bundle URLByAppendingPathComponent:@"LCAppInfo.plist"];
             BOOL exists = NO;
+            if (!url) {
+                if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+                return;
+            }
             NSDictionary *meta = LCAppPlist(url, &exists);
             finalUUID = LCAppContainer(meta);
             if (!finalUUID.length) {
@@ -6545,6 +6573,9 @@ static void LGPruneOrphanedCustomizations(NSDictionary *byKey) {
         [remaining removeObjectForKey:key];
     }
     if (remaining) [defaults setObject:remaining forKey:LGCustomizations];
+    static BOOL scanned;
+    if (scanned && !remaining) return;
+    scanned = YES;
     NSSet *icons = LGReferencedIcons(remaining ?: saved);
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     NSURL *dir = [support URLByAppendingPathComponent:@"LCGridLayout/Icons" isDirectory:YES];
@@ -6811,7 +6842,7 @@ static NSInteger LGDragEdge(CGFloat x, CGFloat y, CGFloat width, CGFloat height)
 static NSUInteger LGCountHidden, LGCountAmbiguous, LGCountDamaged;
 static NSDictionary *LGIconMetadata(NSDictionary *info);
 
-static NSArray<LGEntry *> *LGReadApps(BOOL includeHidden) {
+static NSArray<LGEntry *> *LGReadApps(void) {
     LGCountHidden = LGCountAmbiguous = LGCountDamaged = 0;
     NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
     NSArray<NSURL *> *roots = LCAppsRoots(docs);
@@ -6824,12 +6855,7 @@ static NSArray<LGEntry *> *LGReadApps(BOOL includeHidden) {
         NSDictionary *meta = record.metadata;
         LGEntryState state = LGStateFor(info, meta, record.metadataExists);
         if (state == LGEntryStateDamaged) { LGCountDamaged++; continue; }
-        if (state == LGEntryStateHidden) {
-            LGCountHidden++;
-            if (!includeHidden) continue;
-        }
-        // Match the previous diagnostics policy: only apps that pass metadata and
-        // hidden filtering are counted as ambiguous entries.
+        if (state == LGEntryStateHidden) LGCountHidden++;
         if (record.ambiguous) { LGCountAmbiguous++; continue; }
         LGEntry *entry = [LGEntry new];
         entry.url = record.url;
@@ -6879,7 +6905,11 @@ static NSDictionary *LGInstalledBySourceID(NSArray<LGEntry *> *entries, BOOL unl
         NSString *identifier = entry.sourceBundleId;
         if (!identifier.length) continue;
         LGEntry *existing = map[identifier];
-        if (!existing || LGCompareRelease(entry.version, entry.buildVersion, existing.version, existing.buildVersion) == NSOrderedDescending) {
+        // A source has one row. Show it whenever any visible copy needs an update.
+        NSComparisonResult version = LGCompareVersions(entry.version, existing.version);
+        if (!existing || version == NSOrderedAscending ||
+            (version == NSOrderedSame && entry.buildVersion.length && (!existing.buildVersion.length ||
+             LGCompareVersions(entry.buildVersion, existing.buildVersion) == NSOrderedAscending))) {
             map[identifier] = entry;
         }
     }
@@ -6896,9 +6926,10 @@ static NSString *LGReleaseVersion(id tag) {
     return version;
 }
 
-static NSArray *LGIgnoredRows(NSArray *identifiers, NSDictionary *sources) {
+static NSArray *LGIgnoredRows(NSArray *identifiers, NSDictionary *sources, NSSet *locked) {
     NSMutableArray *rows = [NSMutableArray new];
     for (NSString *identifier in identifiers) {
+        if ([locked containsObject:identifier]) continue;
         LGSourceApp *app = sources[identifier];
         if (!app) {
             // Keep the preference removable even after a source disappears.
@@ -6914,7 +6945,7 @@ static NSArray *LGIgnoredRows(NSArray *identifiers, NSDictionary *sources) {
 // The source manager already sorts by name. Build the store sections once per snapshot.
 static NSArray *LGSourceRows(NSArray<LGSourceApp *> *apps, NSDictionary *installed,
                              NSSet *ignored, NSArray **updates, NSDictionary **categories) {
-    NSMutableArray *newer = [NSMutableArray new], *available = [NSMutableArray new], *current = [NSMutableArray new];
+    NSMutableArray *newer = [NSMutableArray new], *available = categories ? [NSMutableArray new] : nil, *current = categories ? [NSMutableArray new] : nil;
     for (LGSourceApp *app in apps) {
         LGEntry *entry = installed[app.bundleId];
         if (!entry) [available addObject:app];
@@ -6922,6 +6953,7 @@ static NSArray *LGSourceRows(NSArray<LGSourceApp *> *apps, NSDictionary *install
         else [current addObject:app];
     }
     *updates = [newer copy];
+    if (!categories) return nil;
     [newer addObjectsFromArray:available];
     [newer addObjectsFromArray:current];
     NSArray *rows = newer;
@@ -7596,6 +7628,7 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates, LG
 @property(nonatomic, copy) void (^onInstall)(LGSourceApp *app);
 @property(nonatomic, copy) NSDictionary<NSString *, LGEntry *> *installedByBundleId;
 @property(nonatomic, copy) NSArray *catalog, *updates, *categoryNames;
+@property(nonatomic, copy) NSSet *lockedSourceIDs;
 @property(nonatomic, copy) NSDictionary *groups;
 - (void)updateInstalledFromEntries:(NSArray<LGEntry *> *)entries;
 - (void)refreshSources:(id)sender;
@@ -7632,16 +7665,24 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates, LG
 
 - (void)updateInstalledFromEntries:(NSArray<LGEntry *> *)entries {
     self.installedByBundleId = LGInstalledBySourceID(entries, LGSessionHiddenUnlocked);
+    NSMutableSet *locked = [NSMutableSet new];
+    if (!LGSessionHiddenUnlocked) {
+        for (LGEntry *entry in entries)
+            if (entry.hidden && entry.sourceBundleId.length && !self.installedByBundleId[entry.sourceBundleId])
+                [locked addObject:entry.sourceBundleId];
+    }
+    self.lockedSourceIDs = locked;
 }
 
 - (void)refreshSources:(id)sender {
-    if (sender || !self.installedByBundleId) [self updateInstalledFromEntries:LGReadApps(LGSessionHiddenUnlocked)];
-    [LGSourceManager.shared refresh];
-    if (LGSourceManager.shared.loading) [self sourcesDidUpdate:nil];
+    if (sender || !self.installedByBundleId) [self updateInstalledFromEntries:LGReadApps()];
+    if (sender) [LGSourceManager.shared refresh];
+    else [LGSourceManager.shared refreshIfNeeded];
+    [self sourcesDidUpdate:nil];
 }
 
 - (void)hiddenVisibilityChanged:(NSNotification *)notification {
-    [self updateInstalledFromEntries:LGReadApps(LGSessionHiddenUnlocked)];
+    [self updateInstalledFromEntries:LGReadApps()];
     [self sourcesDidUpdate:nil];
 }
 
@@ -7685,7 +7726,7 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates, LG
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"软件源";
-    self.urls = LGSourceURLs(NSUserDefaults.standardUserDefaults);
+    self.urls = LGSourceManager.shared.sourceURLs;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
         target:self action:@selector(addSource)];
 }
@@ -7710,15 +7751,14 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates, LG
 }
 
 - (void)saveURLs:(NSArray *)urls {
-    [NSUserDefaults.standardUserDefaults setObject:urls forKey:LGAltStoreSourceURLsKey];
+    [LGSourceManager.shared saveSourceURLs:urls];
     self.urls = urls;
     [self.tableView reloadData];
-    [LGSourceManager.shared refresh];
 }
 
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)path {
     if (style != UITableViewCellEditingStyleDelete || (NSUInteger)path.row >= self.urls.count) return;
-    NSMutableArray *urls = [LGSourceURLs(NSUserDefaults.standardUserDefaults) mutableCopy];
+    NSMutableArray *urls = [LGSourceManager.shared.sourceURLs mutableCopy];
     [urls removeObject:self.urls[path.row]];
     [self saveURLs:urls];
 }
@@ -7734,7 +7774,7 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates, LG
     UITextField *field = alert.textFields.firstObject;
     [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         NSURL *url = LGResolveURL(field.text, nil);
-        NSArray *urls = LGSourceURLs(NSUserDefaults.standardUserDefaults);
+        NSArray *urls = LGSourceManager.shared.sourceURLs;
         if (url.host.length && !url.isFileURL && ![urls containsObject:url.absoluteString]) {
             [self saveURLs:[urls arrayByAddingObject:url.absoluteString]];
             return;
@@ -7746,7 +7786,7 @@ typedef NS_ENUM(NSInteger, LGStorePage) { LGExplore, LGCategories, LGUpdates, LG
     }]];
     if (![self.urls containsObject:LGGalleryURL]) {
         [alert addAction:[UIAlertAction actionWithTitle:@"恢复 AltGallery" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            NSArray *urls = LGSourceURLs(NSUserDefaults.standardUserDefaults);
+            NSArray *urls = LGSourceManager.shared.sourceURLs;
             if (![urls containsObject:LGGalleryURL]) [self saveURLs:[urls arrayByAddingObject:LGGalleryURL]];
         }]];
     }
@@ -7894,7 +7934,12 @@ static void LGSetStoreIcon(UITableViewCell *cell, UIImage *image) {
     if (ignored) [ids addObject:identifier];
     else [ids removeObject:identifier];
     [defaults setObject:ids forKey:LGIgnoredApps];
-    [self.store sourcesDidUpdate:nil];
+    LGStoreController *store = self.store;
+    NSArray *updates;
+    LGSourceRows(LGSourceManager.shared.apps, store.installedByBundleId, [NSSet setWithArray:ids], &updates, NULL);
+    store.updates = updates;
+    self.navigationController.tabBarItem.badgeValue = updates.count ? @(updates.count).stringValue : nil;
+    [self applyFilter];
     LGNotifyPreferencesDidChange(@"ignoredUpdates");
 }
 
@@ -7924,7 +7969,7 @@ static void LGSetStoreIcon(UITableViewCell *cell, UIImage *image) {
         count = _labels.count;
     } else {
         NSArray *items = self.page == LGIgnored ?
-            LGIgnoredRows([NSUserDefaults.standardUserDefaults stringArrayForKey:LGIgnoredApps], LGSourceManager.shared.appsByBundle) :
+            LGIgnoredRows([NSUserDefaults.standardUserDefaults stringArrayForKey:LGIgnoredApps], LGSourceManager.shared.appsByBundle, store.lockedSourceIDs) :
             self.categoryName ? store.groups[self.categoryName] :
             (self.page == LGUpdates ? store.updates : store.catalog);
         items = LGSearchApps(items, query);
@@ -9165,6 +9210,7 @@ static void LGObserveImport(NSProgress *progress);
     BOOL onApps = state ? state.boolValue : self.onAppsTab;
     BOOL returned = onApps && !self.onAppsTab;
     self.onAppsTab = onApps;
+    if (returned && !LGSourceManager.shared.isCurrentSourceList) [LGSourceManager.shared refresh];
     if (returned && !self.nativeMode) {
         self.headerHoldUntil = CACurrentMediaTime() + 0.45;
         [self lgSuppressNativeSearch:YES];
@@ -9284,13 +9330,11 @@ static void LGObserveImport(NSProgress *progress);
 }
 
 - (void)lgLayoutUpdateBadge {
-    NSUInteger count = self.updatesByEntryKey.count;
-    if (count == 0 || self.installRing) {
+    if (!self.updatesByEntryKey.count || self.installRing) {
         self.updateBadgeLabel.hidden = YES;
         return;
     }
-    NSString *text = count > 99 ? @"99+" : [NSString stringWithFormat:@"%lu", (unsigned long)count];
-    self.updateBadgeLabel.text = text;
+    self.updateBadgeLabel.hidden = NO;
     [self.updateBadgeLabel sizeToFit];
     CGFloat width = MAX(16.0, ceil(self.updateBadgeLabel.bounds.size.width) + 8.0);
     CGFloat buttonWidth = CGRectGetWidth(self.updateButton.bounds);
@@ -9301,7 +9345,8 @@ static void LGObserveImport(NSProgress *progress);
     UIButtonConfiguration *config = self.updateButton.configuration;
     config.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
     self.updateButton.configuration = config;
-    NSUInteger count = self.updatesByEntryKey.count;
+    NSUInteger count = [NSSet setWithArray:self.updatesByEntryKey.allValues ?: @[]].count;
+    self.updateBadgeLabel.text = count > 99 ? @"99+" : @(count).stringValue;
     self.updateButton.accessibilityValue = count ? [NSString stringWithFormat:@"%lu 个可更新", (unsigned long)count] : nil;
     [self lgLayoutUpdateBadge];
 }
@@ -9459,6 +9504,12 @@ static void LGObserveImport(NSProgress *progress);
     if (self.installRing) return;
     if (LGImportTimer) {
         [self showInstallError:@"正在安装其他应用，请稍后再试。"];
+        return;
+    }
+    LGSourceManager *sources = LGSourceManager.shared;
+    if (!sources.isCurrentSourceList) [sources refresh];
+    if (!LGStoreReleaseMatches(app, sources.appsByBundle[app.bundleId])) {
+        [self showInstallError:@"软件源或版本已变更，请重新选择应用。"];
         return;
     }
     NSURL *url = app.latestVersion.downloadURL;
@@ -10119,7 +10170,7 @@ static void LGObserveImport(NSProgress *progress);
     if (!self.openFolderID && !self.layoutEditor && self.arranging && self.followSort) [self setEditingGrid:NO];
     self.folders = LGValidFolders([NSUserDefaults.standardUserDefaults arrayForKey:LGFolders]);
     LGGridController *owner = self.layoutOwner;
-    self.scanOrder = owner.scanOrder ?: LGReadApps(YES);
+    self.scanOrder = owner.scanOrder ?: LGReadApps();
     NSDictionary *sort = self.sortPreferences;
     BOOL seed = !self.followSort && !LGHasLayout(NSUserDefaults.standardUserDefaults);
     if (seed) {
@@ -10189,7 +10240,7 @@ static void LGObserveImport(NSProgress *progress);
     if (self.layoutEditor) return;
     [self lgRefreshUpdateState];
     LGSourceManager *sources = LGSourceManager.shared;
-    if (!sources.appsByBundle && !sources.loading) [sources refresh];
+    if (!sources.isCurrentSourceList) [sources refresh];
 }
 - (void)loadSpaceOrder:(NSArray *)keys {
     NSMutableArray *hidden = [NSMutableArray new];
@@ -13284,9 +13335,39 @@ static void LGDetachOverlay(LGGridController *grid) {
     [LGOverlays removeObject:grid];
 }
 
-// Mounting is shared by the polling tick and by the UIKit appearance hooks. The
-// hooks are the ones that matter on cold start: they run before the host page is
-// composited, so the grid is already in place for the very first frame.
+static void LGPresentPendingRelease(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *tag = LGPendingReleaseTag;
+    NSString *version = [tag hasPrefix:@"v"] ? [tag substringFromIndex:1] : tag;
+    if (!version || [defaults boolForKey:LGDisableReminder] || [version isEqual:[defaults stringForKey:LGSkipRelease]]) {
+        LGPendingReleaseTag = nil;
+        return;
+    }
+    LGGridController *grid = nil;
+    for (LGGridController *candidate in LGOverlays.allObjects)
+        if (candidate.viewIfLoaded.window.isKeyWindow && candidate.onAppsTab) { grid = candidate; break; }
+    if (!grid || grid.arranging || grid.openFolderID || grid.installRing || grid.pendingInstall || grid.draggingCell || grid.pressEntry ||
+        grid.view.window.rootViewController.presentedViewController || grid.presentedViewController ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    LGPendingReleaseTag = nil;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:
+        [NSString stringWithFormat:@"LCPlus %@ 已发布", version]
+        message:[NSString stringWithFormat:@"当前版本 %@。可前往 GitHub 查看更新说明并下载。", @LCPLUS_VERSION]
+        preferredStyle:UIAlertControllerStyleAlert];
+    NSURL *page = [NSURL URLWithString:[@"https://github.com/igarashikenshin/LCPlus/releases/tag/" stringByAppendingString:tag]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"查看更新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"忽略此版本" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [defaults setObject:version forKey:LGSkipRelease];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"不再提醒" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [defaults setBool:YES forKey:LGDisableReminder];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil]];
+    [grid presentViewController:alert animated:YES completion:nil];
+}
+
 static void LGCheckPluginRelease(void) {
     static CFAbsoluteTime retryAfter;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -13309,28 +13390,8 @@ static void LGCheckPluginRelease(void) {
             if ([defaults boolForKey:LGDisableReminder]) return;
             if (LGCompareVersions(version, @LCPLUS_VERSION) == NSOrderedDescending &&
                 ![version isEqual:[defaults stringForKey:LGSkipRelease]]) {
-                LGGridController *grid = nil;
-                for (LGGridController *candidate in LGOverlays.allObjects)
-                    if (candidate.viewIfLoaded.window.isKeyWindow && candidate.onAppsTab) { grid = candidate; break; }
-                if (!grid || grid.arranging || grid.openFolderID || grid.installRing || grid.pendingInstall ||
-                    grid.view.window.rootViewController.presentedViewController || grid.presentedViewController ||
-                    UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:
-                    [NSString stringWithFormat:@"LCPlus %@ 已发布", version]
-                    message:[NSString stringWithFormat:@"当前版本 %@。可前往 GitHub 查看更新说明并下载。", @LCPLUS_VERSION]
-                    preferredStyle:UIAlertControllerStyleAlert];
-                NSURL *page = [NSURL URLWithString:[@"https://github.com/igarashikenshin/LCPlus/releases/tag/" stringByAppendingString:release[@"tag_name"]]];
-                [alert addAction:[UIAlertAction actionWithTitle:@"查看更新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                    [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
-                }]];
-                [alert addAction:[UIAlertAction actionWithTitle:@"忽略此版本" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                    [defaults setObject:version forKey:LGSkipRelease];
-                }]];
-                [alert addAction:[UIAlertAction actionWithTitle:@"不再提醒" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                    [defaults setBool:YES forKey:LGDisableReminder];
-                }]];
-                [alert addAction:[UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil]];
-                [grid presentViewController:alert animated:YES completion:nil];
+                LGPendingReleaseTag = release[@"tag_name"];
+                LGPresentPendingRelease();
             }
             [defaults setDouble:CFAbsoluteTimeGetCurrent() forKey:LGLastCheck];
             retryAfter = 0;
@@ -13338,6 +13399,9 @@ static void LGCheckPluginRelease(void) {
     }] resume];
 }
 
+// Mounting is shared by the polling tick and by the UIKit appearance hooks. The
+// hooks are the ones that matter on cold start: they run before the host page is
+// composited, so the grid is already in place for the very first frame.
 static LGGridController *LGMountOverlay(UIViewController *host) {
     if (!host || !host.view) return nil;
     LGGridController *grid = objc_getAssociatedObject(host, LGOverlayKey);
@@ -13516,6 +13580,7 @@ static void LGTick(void) {
             if (grid) [active addObject:grid];
         }
     }
+    if (LGPendingReleaseTag) LGPresentPendingRelease();
     // Snapshot enumeration: grid state changes during the loop (tab visibility,
     // layout) must not mutate the hash table mid-enumeration.
     for (LGGridController *grid in LGOverlays.allObjects) {
@@ -13531,6 +13596,7 @@ static void LGTick(void) {
         if ([active containsObject:grid]) {
             if (grid.wasAway) {
                 grid.wasAway = NO;
+                if (!LGSourceManager.shared.isCurrentSourceList) [LGSourceManager.shared refresh];
                 // One missed tick is normal while SwiftUI swaps its hierarchy; only a
                 // real absence is worth a rescan. Without this guard the list reloaded
                 // and logged "Loaded N app(s)" several times a second.
@@ -13560,6 +13626,8 @@ static void LGTick(void) {
 
 @implementation UIViewController (LCGridEarlyMount)
 - (void)lg_earlyViewWillAppear:(BOOL)animated {
+    if (strstr(class_getName(self.class), "HostingController") && [NSStringFromClass(self.class) containsString:@"LCSourcesView"])
+        [LGSourceManager.shared nativeSourcesAppeared:self];
     [self lg_earlyViewWillAppear:animated];   // original IMP after the exchange
     if (!LGForcingLayout && LGIsAppListHost(self)) LGMountOverlay(self);
 }
@@ -14010,6 +14078,7 @@ void LGClearPluginStorage(BOOL reset, void (^completion)(BOOL)) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(YES); });
         return;
     }
+    if (reset) LGPendingReleaseTag = nil;
     LGResetGridDefaults(NSUserDefaults.standardUserDefaults, reset);
     LGRunningGuestDisplayCacheInvalidate();
     [LGNativeIcons removeAllObjects];

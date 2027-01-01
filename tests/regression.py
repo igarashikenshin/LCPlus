@@ -481,6 +481,10 @@ int main(int argc, const char **argv) {
         check(LGCompareVersions(@"1.10", @"1.9") == NSOrderedDescending && LGCompareVersions(@"1", @"1.0.0") == NSOrderedSame, @"纯数字版本和末尾零");
         NSDictionary *first = @{@"version":@"2.0",@"buildNumber":@"10",@"downloadURL":@"10.ipa"};
         NSDictionary *last = @{@"version":@"2.0",@"buildNumber":@"12",@"downloadURL":@"12.ipa"};
+        NSDictionary *future = @{@"version":@"9.0",@"minOSVersion":@"999.0",@"downloadURL":@"future.ipa"};
+        check([LGBestVersionForApp(@{@"versions":@[future,last]},base).version isEqual:@"2.0"] &&
+              !LGBestVersionForApp(@{@"versions":@[future],@"version":@"9.0",@"downloadURL":@"future.ipa"},base),
+              @"过滤不支持的系统版本，不用重复的顶层下载地址绕过检查");
         LGSourceApp *a = [LGSourceApp new], *b = [LGSourceApp new];
         a.bundleId = b.bundleId = @"org.example.app";
         a.latestVersion = LGBestVersionForApp(@{@"versions":@[first,last]},base);
@@ -512,7 +516,19 @@ int main(int argc, const char **argv) {
             check([LGSearchApps(rows,@"music") isEqual:@[a,fresh]] && !LGSearchApps(updates,@"absent").count, @"标签搜索和更新页无结果");
             rows = LGSourceRows(source,localApps,[NSSet setWithObject:a.bundleId],&updates,&categories);
             check(!updates.count && [rows containsObject:a] && LGSourceHasUpdateForEntry(a,installed), @"忽略仅隐藏提醒，保留手动更新");
-            NSArray *ignored = LGIgnoredRows(@[a.bundleId,@"missing"],@{a.bundleId:a});
+            NSArray *ignored = LGIgnoredRows(@[a.bundleId,@"missing"],@{a.bundleId:a},nil);
+            NSSet *locked = [NSSet setWithObject:a.bundleId];
+            check(!LGIgnoredRows(@[a.bundleId],@{a.bundleId:a},locked).count &&
+                  !LGIgnoredRows(@[a.bundleId],@{},locked).count, @"回锁后不通过名称或失效来源包名显示隐藏记录");
+            LGEntry *older = [LGEntry new], *newer = [LGEntry new];
+            older.bundleId = newer.bundleId = a.bundleId;
+            older.version = newer.version = @"2.0";
+            older.buildVersion = @"11"; newer.buildVersion = @"12";
+            check(LGInstalledBySourceID(@[older,newer],NO)[a.bundleId] == older &&
+                  LGInstalledBySourceID(@[newer,older],NO)[a.bundleId] == older &&
+                  LGSourceHasUpdateForEntry(a,older) && !LGSourceHasUpdateForEntry(a,newer), @"同包任一可见副本有更新即提示");
+            older.hidden = YES;
+            check(LGInstalledBySourceID(@[older,newer],NO)[a.bundleId] == newer, @"回锁后排除旧的隐藏副本");
             check(ignored.firstObject == a && [[ignored.lastObject bundleId] isEqual:@"missing"], @"来源失效仍可移除忽略");
             LGSourceRows(source,localApps,nil,&updates,&categories);
             check([updates isEqual:@[a]], @"取消忽略立即恢复更新");
@@ -528,7 +544,7 @@ int main(int argc, const char **argv) {
             @"category":@"utilities", @"categories":@[@"工具", @"games"], @"tags":@[@"  IPA，ipa", @{@"name":@"摄影"}, NSNull.null, @4],
             @"subtitle":@"Subtitle", @"localizedDescription":@"Summary", @"versions":@[first,
             @{@"version":@"2.0",@"buildNumber":@12,@"downloadURL":@"/test.ipa",@"localizedDescription":@"Notes",
-              @"date":@"2026-12-16T12:00:00Z",@"size":@1024,@"minOSVersion":@"16.0"}],
+              @"date":@"2026-12-16T12:00:00Z",@"size":@1024,@"minOSVersion":@"13.0"}],
             @"screenshots":@{@"iphone":@[@{@"imageURL":@"/phone.png"}, @"/phone.png", NSNull.null],
                                 @"ipad":@[@"tablet.png"]}};
         NSDictionary *legacy = @{@"bundleIdentifier":@"org.test.legacy",@"version":@"1.2", @"downloadURL":@"b.ipa",
@@ -556,7 +572,7 @@ int main(int argc, const char **argv) {
             check([LGNewestFirst(@[missing,parsed.lastObject,offset,parsed.firstObject]) isEqual:@[parsed.firstObject,offset,parsed.lastObject,missing]], @"按实际时间倒序，无日期置底");
         }
         check([release.releaseNotes isEqual:@"Notes"] && release.downloadSize == 1024 &&
-              [release.minimumOS isEqual:@"16.0"] && [release.releaseDate hasPrefix:@"2026-12-16"], @"更新说明及大小匹配最新构建");
+              [release.minimumOS isEqual:@"13.0"] && [release.releaseDate hasPrefix:@"2026-12-16"], @"更新说明及大小匹配最新构建");
         check(parsed.firstObject.phoneScreenshots.count == 1 &&
               [parsed.firstObject.phoneScreenshots.firstObject.absoluteString isEqual:@"https://example.org/phone.png"] &&
               [parsed.firstObject.padScreenshots.firstObject.lastPathComponent isEqual:@"tablet.png"], @"按设备解析截图并过滤重复项");
@@ -995,6 +1011,17 @@ int main(int argc, const char **argv) {
         int held = open([testFile stringByAppendingString:@".lock"].fileSystemRepresentation,O_CREAT|O_RDWR,0600);
         if (held < 0 || flock(held, LOCK_EX|LOCK_NB)) return 2;
         check(!LCCommitConfig(NO, ^(NSMutableDictionary *config){config[@"busy"]=@YES;}), @"外部持锁时结束等待，不覆盖原文件");
+        {
+            NSURL *restore = [NSURL fileURLWithPath:[testFile stringByAppendingString:@".restore"] isDirectory:YES];
+            NSURL *old = [restore URLByAppendingPathComponent:@"Icons/old.png"];
+            NSURL *bg = [restore URLByAppendingPathComponent:@"background.jpg"];
+            NSData *image = [@"image" dataUsingEncoding:NSUTF8StringEncoding];
+            check(!LGRestoreFiles(restore,[NSSet setWithObject:@"old.png"],@{@"old.png":image,@"__background.jpg":image},nil), @"首次恢复图片");
+            check(LGRestoreFiles(restore,[NSSet set],@{},@{}) && [[NSData dataWithContentsOfURL:old] isEqual:image] &&
+                  [[NSData dataWithContentsOfURL:bg] isEqual:image], @"共享配置锁冲突时撤销图标替换和背景删除");
+            check(!LGRestoreFiles(restore,[NSSet set],@{},nil) && ![NSData dataWithContentsOfURL:old] &&
+                  ![NSData dataWithContentsOfURL:bg], @"无图备份成功替换旧图片");
+        }
         close(held);
         LCCommitConfig(NO, ^(NSMutableDictionary *config){LCUpdateFolder(config,@"screenScaleFolders",@"A",@0.8,NO);});
         LCCommitConfig(NO, ^(NSMutableDictionary *config){LCUpdateFolder(config,@"screenScaleFolders",@"B",@1.2,NO);});

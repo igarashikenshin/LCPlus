@@ -39,6 +39,11 @@ FOUNDATION_EXPORT NSUserDefaults *LGAppGroupDefaults(void);
 @property(nonatomic, assign) BOOL hasConfiguredSources;
 + (instancetype)shared;
 - (void)refresh;
+- (void)refreshIfNeeded;
+- (void)nativeSourcesAppeared:(id)controller;
+- (NSArray<NSString *> *)sourceURLs;
+- (void)saveSourceURLs:(NSArray<NSString *> *)urls;
+- (BOOL)isCurrentSourceList;
 @end
 
 FOUNDATION_EXPORT NSComparisonResult LGCompareVersions(NSString *a, NSString *b);
