@@ -1,6 +1,9 @@
 #import <Foundation/Foundation.h>
 
 FOUNDATION_EXPORT NSString *const LGSourceManagerDidUpdateNotification;
+FOUNDATION_EXPORT NSString *const LGAltStoreSourceURLsKey;
+FOUNDATION_EXPORT NSString *const LGGalleryURL;
+FOUNDATION_EXPORT NSArray<NSString *> *LGSourceURLs(NSUserDefaults *defaults);
 FOUNDATION_EXPORT NSUserDefaults *LGAppGroupDefaults(void);
 
 @interface LGSourceVersion : NSObject

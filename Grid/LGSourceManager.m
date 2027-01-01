@@ -2,7 +2,8 @@
 #import <objc/message.h>
 
 NSString *const LGSourceManagerDidUpdateNotification = @"LCGridLayoutSourceDidUpdate";
-static NSString *const LGAltStoreSourceURLsKey = @"LCAltStoreSourceURLs";
+NSString *const LGGalleryURL = @"https://raw.githubusercontent.com/bebound/AltGallery/refs/heads/master/all-apps.json";
+NSString *const LGAltStoreSourceURLsKey = @"LCAltStoreSourceURLs";
 
 @implementation LGSourceVersion
 @end
@@ -98,17 +99,23 @@ NSURL *LGResolveURL(id raw, NSURL *baseURL) {
     return ([scheme isEqual:@"https"] || [scheme isEqual:@"http"]) && url.host.length ? url : nil;
 }
 
-static NSArray<NSString *> *LGSourceURLs(void) {
-    NSArray *stored = [NSUserDefaults.standardUserDefaults arrayForKey:LGAltStoreSourceURLsKey];
-    if (![stored isKindOfClass:NSArray.class] || stored.count == 0) {
-        NSUserDefaults *group = LGAppGroupDefaults();
-        if (group) stored = [group arrayForKey:LGAltStoreSourceURLsKey];
-    }
+NSArray<NSString *> *LGSourceURLs(NSUserDefaults *defaults) {
+    NSArray *stored = [defaults arrayForKey:LGAltStoreSourceURLsKey];
+    if (!stored) stored = [LGAppGroupDefaults() arrayForKey:LGAltStoreSourceURLsKey];
     NSMutableOrderedSet<NSString *> *urls = [NSMutableOrderedSet orderedSet];
     for (id value in ([stored isKindOfClass:NSArray.class] ? stored : @[])) {
         if (![value isKindOfClass:NSString.class]) continue;
         NSString *raw = [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (raw.length) [urls addObject:raw];
+    }
+    // LC owns the list. An empty list after first use is an intentional deletion.
+    NSString *seeded = @"LCPlus.didOfferAltGallery";
+    if (![defaults boolForKey:seeded]) {
+        if (![urls containsObject:LGGalleryURL]) {
+            [urls addObject:LGGalleryURL];
+            [defaults setObject:urls.array forKey:LGAltStoreSourceURLsKey];
+        }
+        [defaults setBool:YES forKey:seeded];
     }
     return urls.array;
 }
@@ -299,14 +306,14 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
 
 - (void)refresh {
     if (self.loading) return;
-    NSArray<NSString *> *rawSources = LGSourceURLs();
+    NSArray<NSString *> *rawSources = LGSourceURLs(NSUserDefaults.standardUserDefaults);
     self.hasConfiguredSources = rawSources.count > 0;
     if (rawSources.count == 0) {
         _lastBatches = nil;
         self.loading = NO;
         self.apps = @[];
         self.appsByBundle = @{};
-        self.errors = @[@"请先在 LiveContainer 的 Sources 页面添加 AltStore / SideStore 源"];
+        self.errors = @[@"请在「探索 → 软件源」添加 AltStore 或 SideStore 源"];
         [[NSNotificationCenter defaultCenter] postNotificationName:LGSourceManagerDidUpdateNotification object:self];
         return;
     }
@@ -379,7 +386,7 @@ NSArray<LGSourceApp *> *LGParseSourceData(NSData *data, NSURL *baseURL, NSError 
             return order == NSOrderedSame ? [a.bundleId compare:b.bundleId] : order;
         }];
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![rawSources isEqual:LGSourceURLs()]) {
+            if (![rawSources isEqual:LGSourceURLs(NSUserDefaults.standardUserDefaults)]) {
                 self.loading = NO;
                 [self refresh];
                 return;

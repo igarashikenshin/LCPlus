@@ -467,6 +467,14 @@ int main(int argc, const char **argv) {
             NSURL *url = [NSURL URLWithString:link];
             check([LGPackageURL(url,YES) isEqual:url], @"其他来源和含凭证链接不交给代理");
         }
+        NSString *sourceSuite = NSUUID.UUID.UUIDString;
+        NSUserDefaults *sourcePrefs = [[NSUserDefaults alloc] initWithSuiteName:sourceSuite];
+        [sourcePrefs setObject:@[@"https://example.org"] forKey:LGAltStoreSourceURLsKey];
+        check([LGSourceURLs(sourcePrefs) isEqual:@[@"https://example.org",LGGalleryURL]] &&
+              LGSourceURLs(sourcePrefs).count == 2, @"保留原生来源，预置源只追加一次");
+        [sourcePrefs setObject:@[] forKey:LGAltStoreSourceURLsKey];
+        check(!LGSourceURLs(sourcePrefs).count, @"删除全部来源后不自动加回");
+        [sourcePrefs removePersistentDomainForName:sourceSuite];
         check([LGResolveURL(@"app.ipa", base).absoluteString isEqual:@"https://example.org/source/app.ipa"], @"普通相对路径");
         NSURL *url = LGResolveURL(@"/ipa/a.ipa", base);
         check([url.absoluteString isEqual:@"https://example.org/ipa/a.ipa"], [NSString stringWithFormat:@"站点根相对路径 → %@", url]);
@@ -496,13 +504,21 @@ int main(int argc, const char **argv) {
             fresh.categories = @[@"Tools", @"Music"];
             other.categories = @[@"tools"];
             a.categories = @[@"Music"];
-            NSArray *rows = LGSourceRows(source,localApps,&updates,&categories);
+            NSArray *rows = LGSourceRows(source,localApps,nil,&updates,&categories);
             check([rows isEqual:@[a,fresh,other,latest]] && [updates isEqual:@[a]], @"更新页只列出本机有更新的应用，含同版本不同构建");
             check([categories[@"Tools"] isEqual:@[fresh,other]] && [categories[@"Music"] isEqual:@[a,fresh]] &&
                   categories.count == 2, @"合并大小写不同的标签，多分类保留同一应用");
             check([LGSearchApps(rows,@"studio") isEqual:@[other]] && [LGSearchApps(categories[@"Music"],@"free") isEqual:@[fresh]], @"开发者和分类内搜索");
             check([LGSearchApps(rows,@"music") isEqual:@[a,fresh]] && !LGSearchApps(updates,@"absent").count, @"标签搜索和更新页无结果");
-            LGSourceRows(source,@{},&updates,&categories);
+            rows = LGSourceRows(source,localApps,[NSSet setWithObject:a.bundleId],&updates,&categories);
+            check(!updates.count && [rows containsObject:a] && LGSourceHasUpdateForEntry(a,installed), @"忽略仅隐藏提醒，保留手动更新");
+            NSArray *ignored = LGIgnoredRows(@[a.bundleId,@"missing"],@{a.bundleId:a});
+            check(ignored.firstObject == a && [[ignored.lastObject bundleId] isEqual:@"missing"], @"来源失效仍可移除忽略");
+            LGSourceRows(source,localApps,nil,&updates,&categories);
+            check([updates isEqual:@[a]], @"取消忽略立即恢复更新");
+            check([LGReleaseVersion(@"v1.0.12") isEqual:@"1.0.12"] && !LGReleaseVersion(@"v1.0.12-beta") &&
+                !LGReleaseVersion(NSNull.null) && !LGReleaseVersion(@"1..1"), @"插件更新只识别正式版本");
+            LGSourceRows(source,@{},nil,&updates,&categories);
             check(!updates.count, @"回锁后剔除不在可见安装清单中的更新");
         }
         a.latestVersion = LGBestVersionForApp(@{@"versions":@[first]},base);
@@ -592,7 +608,7 @@ int main(int argc, const char **argv) {
             other.originalBundleId = LGOriginalBundleID(@{@"doUseLCBundleId":@YES, @"LCOrignalBundleIdentifier":@"org.other"});
             NSDictionary *index = LGInstalledBySourceID(@[masked,other],NO);
             NSArray *updates; NSDictionary *groups;
-            LGSourceRows(parsed,index,&updates,&groups);
+            LGSourceRows(parsed,index,nil,&updates,&groups);
             check(index.count == 2 && index[@"org.example.app"] == masked && !index[masked.bundleId] &&
                   [updates isEqual:@[parsed.firstObject]], @"共用 LC 包名的不同应用按原包名分开匹配更新");
             check([LGInstallIconKey(parsed.firstObject.bundleId,@[masked,other],nil) isEqual:savedKey] &&
@@ -888,6 +904,18 @@ int main(int argc, const char **argv) {
         NSDictionary *gridSort = LGGridSort(host,local);
         check([LGSortedEntries(@[two,ten,one],gridSort[@"mode"],gridSort[@"order"]) isEqual:@[ten,two,one]],
               @"读取新版原生网格顺序，新增副本保留扫描次序");
+        [host setObject:@"list" forKey:@"LCAppListLayout"];
+        [host setObject:@"reverseAlphabetical" forKey:@"LCAppListSortOrder"];
+        check([LGGridSort(host,local)[@"mode"] isEqual:@"reverse_alphabetical"], @"3.8.19 跟随原生列表名称降序");
+        [host setObject:@"lastLaunched" forKey:@"LCAppListSortOrder"];
+        check([LGGridSort(host,local)[@"mode"] isEqual:@"last_launched"], @"3.8.19 跟随列表最近打开");
+        [host setObject:@"custom" forKey:@"LCAppSortType"];
+        check([LGGridSort(host,local)[@"mode"] isEqual:@"manual"], @"列表自动排序不覆盖手动布局");
+        [host removeObjectForKey:@"LCAppSortType"];
+        [host setObject:@"grid" forKey:@"LCAppListLayout"];
+        check([LGGridSort(host,local) isEqual:gridSort], @"返回网格忽略保留的列表排序");
+        [host removeObjectForKey:@"LCAppListSortOrder"];
+        [host removeObjectForKey:@"LCAppListLayout"];
         for (NSString *mode in LGAutomaticSortModes()) {
             [host setObject:mode forKey:@"LCAppSortType"];
             NSString *expected = [mode isEqual:@"default"] ? @"grid" : mode;
